@@ -1,0 +1,296 @@
+// Package verify executes end-to-end HTTP and database verification checks
+// against Kenya Payments: CBK M-Pesa limit enforcement, KRA VAT/exempt invoice creation,
+// STK Push idempotency, Daraja STK callback settlement & replay safety, double-entry
+// trial balance, B2C disbursement, reconciliation, audit chain, and SQL table discovery.
+package verify
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/kenya-payments/kenya-payments/payments"
+	"github.com/kenya-payments/kenya-payments/routes"
+	"github.com/kenya-payments/kenya-payments/store"
+	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
+)
+
+type CheckResult struct {
+	Name    string `json:"name"`
+	Passed  bool   `json:"passed"`
+	Details string `json:"details,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+type VerificationReport struct {
+	TenantID  string        `json:"tenant_id"`
+	Passed    bool          `json:"passed"`
+	Total     int           `json:"total"`
+	PassedCnt int           `json:"passed_count"`
+	FailedCnt int           `json:"failed_count"`
+	StoreInfo string        `json:"store_info"`
+	Tables    []string      `json:"tables,omitempty"`
+	Checks    []CheckResult `json:"checks"`
+}
+
+func (r *VerificationReport) FormatText() string {
+	var sb strings.Builder
+	status := "PASS"
+	if !r.Passed {
+		status = "FAIL"
+	}
+	fmt.Fprintf(&sb, "=== Kenya Payments Verification [%s] (tenant=%s store=%s) ===\n", status, r.TenantID, r.StoreInfo)
+	fmt.Fprintf(&sb, "Checks: %d total (%d passed, %d failed)\n", r.Total, r.PassedCnt, r.FailedCnt)
+	if len(r.Tables) > 0 {
+		fmt.Fprintf(&sb, "DB Tables (%d): %s\n", len(r.Tables), strings.Join(r.Tables, ", "))
+	}
+	sb.WriteString("\n")
+	for _, c := range r.Checks {
+		tag := "PASS"
+		if !c.Passed {
+			tag = "FAIL"
+		}
+		fmt.Fprintf(&sb, "[%s] %s", tag, c.Name)
+		if c.Details != "" {
+			fmt.Fprintf(&sb, " — %s", c.Details)
+		}
+		sb.WriteByte('\n')
+		if c.Error != "" {
+			fmt.Fprintf(&sb, "  x ERROR: %s\n", c.Error)
+		}
+	}
+	return sb.String()
+}
+
+type Options struct {
+	BaseURL    string
+	Handler    http.Handler
+	Hub        *payments.PaymentHub
+	TenantID   string
+	HTTPClient *http.Client
+}
+
+type Runner struct {
+	opts Options
+}
+
+func NewRunner(opts Options) *Runner {
+	if opts.TenantID == "" {
+		opts.TenantID = "verify-pay"
+	}
+	if opts.HTTPClient == nil {
+		opts.HTTPClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	return &Runner{opts: opts}
+}
+
+func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
+	baseURL := strings.TrimRight(r.opts.BaseURL, "/")
+	if baseURL == "" {
+		if r.opts.Handler == nil {
+			return nil, fmt.Errorf("verify.Runner requires BaseURL or Handler")
+		}
+		srv := httptest.NewServer(r.opts.Handler)
+		defer srv.Close()
+		baseURL = srv.URL
+	}
+
+	rep := &VerificationReport{TenantID: r.opts.TenantID, Passed: true}
+	if r.opts.Hub != nil && r.opts.Hub.Store != nil {
+		rep.StoreInfo = r.opts.Hub.Store.DriverInfo()
+		if sqlSt, ok := extractSQLStore(r.opts.Hub.Store); ok {
+			if tables, err := sqlSt.DiscoverTables(ctx); err == nil {
+				rep.Tables = tables
+			}
+		}
+	}
+
+	record := func(name string, err error, details string) {
+		cr := CheckResult{Name: name, Passed: err == nil, Details: details}
+		if err != nil {
+			cr.Error = err.Error()
+			rep.Passed = false
+			rep.FailedCnt++
+		} else {
+			rep.PassedCnt++
+		}
+		rep.Total++
+		rep.Checks = append(rep.Checks, cr)
+	}
+
+	// 1. Health endpoint
+	code, body, err := r.call(ctx, http.MethodGet, baseURL+routes.PathHealth, nil)
+	if err == nil && code != 200 {
+		err = fmt.Errorf("expected 200, got %d (%s)", code, string(body))
+	}
+	record("Health endpoint", err, routes.PathHealth)
+
+	// 2. Smart 404 typo suggestion
+	code, body, err = r.call(ctx, http.MethodGet, baseURL+"/v1/paymnts", nil)
+	if err == nil && (code != 404 || !strings.Contains(string(body), routes.PathPayments)) {
+		err = fmt.Errorf("expected 404 suggesting %s, got %d (%s)", routes.PathPayments, code, string(body))
+	}
+	record("Smart 404 route typo suggestion", err, "/v1/paymnts -> "+routes.PathPayments)
+
+	// 3. CBK M-Pesa single tx ceiling (> KES 250,000 blocked with 422)
+	code, _, err = r.call(ctx, http.MethodPost, baseURL+routes.PathPaymentsSTK, map[string]any{
+		"tenant_id": r.opts.TenantID, "order_reference": "ORD-BIG", "phone": "0712345678", "amount_cents": 26000000,
+	})
+	if err == nil && code != 422 {
+		err = fmt.Errorf("expected 422 blocking > KES 250,000 STK push, got %d", code)
+	}
+	record("CBK / M-Pesa ceiling guard (>KES 250,000)", err, "blocked over-limit STK")
+
+	// 4. Create KRA medical VAT-exempt invoice + idempotent STK Push
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathInvoices, map[string]any{
+		"tenant_id": r.opts.TenantID, "customer_id": "P100", "customer_name": "Jane Wanjiku",
+		"lines": []map[string]any{{"description": "Home nursing shift", "quantity": 1, "unit_price_cents": 150000, "vat_exempt": true}},
+	})
+	var invID string
+	if err == nil && code == 201 {
+		invID = jsonStringField(body, "id")
+	} else if err == nil {
+		err = fmt.Errorf("invoice failed: %d %s", code, string(body))
+	}
+	record("KRA / medical VAT-exempt invoice creation", err, invID)
+
+	idk := fmt.Sprintf("ver-stk-%d", time.Now().UnixNano())
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathPaymentsSTK, map[string]any{
+		"tenant_id": r.opts.TenantID, "order_reference": "ORD-VER-1", "invoice_id": invID,
+		"phone": "0712345678", "amount_cents": 150000, "platform_fee_bps": 500,
+		"beneficiary_account": "escrow:CG-VER", "idempotency_key": idk,
+	})
+	var payID, checkoutID, merchID string
+	if err == nil && code == 201 {
+		payID = jsonStringField(body, "id")
+		checkoutID = jsonStringField(body, "checkout_request_id")
+		merchID = jsonStringField(body, "merchant_request_id")
+		code2, body2, err2 := r.call(ctx, http.MethodPost, baseURL+routes.PathPaymentsSTK, map[string]any{
+			"tenant_id": r.opts.TenantID, "order_reference": "ORD-VER-1", "phone": "0712345678", "amount_cents": 150000, "idempotency_key": idk,
+		})
+		if err2 != nil || code2 != 201 || jsonStringField(body2, "id") != payID {
+			err = fmt.Errorf("STK idempotency mismatch: id1=%s id2=%s err=%v", payID, jsonStringField(body2, "id"), err2)
+		}
+	} else if err == nil {
+		err = fmt.Errorf("STK push failed: %d %s", code, string(body))
+	}
+	record("Idempotent M-Pesa STK Push initiation", err, payID)
+
+	// 5. Daraja STK Callback settlement + replay idempotency check
+	receipt := fmt.Sprintf("VER%d", time.Now().UnixNano()%1000000)
+	cbPayload := map[string]any{
+		"Body": map[string]any{"stkCallback": map[string]any{
+			"MerchantRequestID": merchID, "CheckoutRequestID": checkoutID,
+			"ResultCode": 0, "ResultDesc": "The service request is processed successfully.",
+			"CallbackMetadata": map[string]any{"Item": []map[string]any{
+				{"Name": "Amount", "Value": 1500},
+				{"Name": "MpesaReceiptNumber", "Value": receipt},
+			}},
+		}},
+	}
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathWebhookMpesaSTK, cbPayload)
+	if err == nil && code == 200 {
+		code2, body2, err2 := r.call(ctx, http.MethodPost, baseURL+routes.PathWebhookMpesaSTK, cbPayload)
+		if err2 != nil || code2 != 200 || !jsonBoolField(body2, "replayed") {
+			err = fmt.Errorf("expected replayed=true on duplicate callback, got %d %s err=%v", code2, string(body2), err2)
+		}
+	} else if err == nil {
+		err = fmt.Errorf("callback failed: %d %s", code, string(body))
+	}
+	record("Daraja STK callback settlement & replay guard", err, receipt)
+
+	// 6. B2C payout + Double-Entry Trial Balance
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathPayoutsB2C, map[string]any{
+		"tenant_id": r.opts.TenantID, "recipient_id": "CG-VER", "recipient_name": "Nurse Grace",
+		"phone": "0722112233", "source_account": "escrow:CG-VER", "amount_cents": 142500, "remarks": "Verify payout",
+	})
+	if err == nil && code != 201 {
+		err = fmt.Errorf("B2C payout failed: %d %s", code, string(body))
+	}
+	record("M-Pesa B2C disbursement & split ledger", err, "KES 1425.00")
+
+	code, body, err = r.call(ctx, http.MethodGet, baseURL+routes.PathLedgerTrialBal+"?tenant_id="+url.QueryEscape(r.opts.TenantID)+"&currency=KES", nil)
+	if err == nil && (code != 200 || !jsonBoolField(body, "balanced")) {
+		err = fmt.Errorf("trial balance check failed: %d %s", code, string(body))
+	}
+	record("Double-entry ledger Trial Balance (Debits == Credits)", err, "balanced=true")
+
+	// 7. Settlement Reconciliation
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathReconcile, map[string]any{
+		"tenant_id": r.opts.TenantID, "provider": "mpesa",
+		"lines": []map[string]any{{"external_ref": receipt, "amount_cents": 150000}},
+	})
+	if err == nil && code != 200 {
+		err = fmt.Errorf("reconcile failed: %d %s", code, string(body))
+	}
+	record("Settlement statement reconciliation", err, receipt+" matched")
+
+	// 8. Hash-chained financial audit integrity
+	code, body, err = r.call(ctx, http.MethodGet, baseURL+routes.PathAuditVerify+"?tenant_id="+url.QueryEscape(r.opts.TenantID), nil)
+	if err == nil && (code != 200 || !jsonBoolField(body, "valid")) {
+		err = fmt.Errorf("audit verify failed: %d %s", code, string(body))
+	}
+	record("Hash-chained financial audit integrity", err, "SHA-256 chain valid")
+
+	return rep, nil
+}
+
+func (r *Runner) call(ctx context.Context, method, endpoint string, payload any) (int, []byte, error) {
+	var bodyReader io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := r.opts.HTTPClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, err
+}
+
+func jsonBoolField(body []byte, field string) bool {
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return false
+	}
+	v, _ := m[field].(bool)
+	return v
+}
+
+func jsonStringField(body []byte, field string) string {
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return ""
+	}
+	v, _ := m[field].(string)
+	return v
+}
+
+func extractSQLStore(st store.Store) (*sqlstore.Store, bool) {
+	if s, ok := st.(*sqlstore.Store); ok {
+		return s, true
+	}
+	if sp, ok := st.(*store.SplitStore); ok {
+		if s, ok := sp.Primary.(*sqlstore.Store); ok {
+			return s, true
+		}
+	}
+	return nil, false
+}

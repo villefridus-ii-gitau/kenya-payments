@@ -1,0 +1,7 @@
+{
+  "name": "@kenya-payments/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "TypeScript SDK client for Kenya Payments (M-Pesa Daraja, Double-Entry Ledger, KRA VAT, Reconciliation)",
+  "main": "index.ts"
+}

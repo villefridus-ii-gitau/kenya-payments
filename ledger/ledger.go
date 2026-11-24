@@ -1,0 +1,137 @@
+// Package ledger implements a strict double-entry general ledger enforcing zero
+// unbalanced postings (SUM(debits) == SUM(credits)) and Trial Balance auditing.
+package ledger
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/kenya-payments/kenya-payments/store"
+)
+
+var ErrUnbalancedJournal = errors.New("double-entry violation: total debits must equal total credits and be > 0")
+
+type AccountBalance struct {
+	Account      string `json:"account"`
+	Currency     string `json:"currency"`
+	DebitsCents  int64  `json:"debits_cents"`
+	CreditsCents int64  `json:"credits_cents"`
+	NetCents     int64  `json:"net_cents"`
+}
+
+type TrialBalance struct {
+	TenantID     string           `json:"tenant_id"`
+	Currency     string           `json:"currency"`
+	Balanced     bool             `json:"balanced"`
+	TotalDebits  int64            `json:"total_debits"`
+	TotalCredits int64            `json:"total_credits"`
+	Accounts     []AccountBalance `json:"accounts"`
+}
+
+type Service struct {
+	store store.Store
+}
+
+func NewService(st store.Store) *Service { return &Service{store: st} }
+
+// PostJournal validates SUM(debits) == SUM(credits) and saves an immutable JournalEntry.
+func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, memo string, lines []store.LedgerLine) (*store.JournalEntry, error) {
+	if tenantID == "" || len(lines) < 2 {
+		return nil, fmt.Errorf("%w: tenant_id and at least 2 lines required", ErrUnbalancedJournal)
+	}
+	var sumD, sumC int64
+	for _, l := range lines {
+		if l.Account == "" || l.DebitCents < 0 || l.CreditCents < 0 || (l.DebitCents == 0 && l.CreditCents == 0) {
+			return nil, fmt.Errorf("%w: invalid line %+v", ErrUnbalancedJournal, l)
+		}
+		sumD += l.DebitCents
+		sumC += l.CreditCents
+	}
+	if sumD == 0 || sumD != sumC {
+		return nil, fmt.Errorf("%w: debits=%d credits=%d", ErrUnbalancedJournal, sumD, sumC)
+	}
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	entry := &store.JournalEntry{
+		ID:            "jr_" + hex.EncodeToString(b),
+		TenantID:      tenantID,
+		ReferenceType: refType,
+		ReferenceID:   refID,
+		Lines:         lines,
+		TotalDebits:   sumD,
+		TotalCredits:  sumC,
+		PostedAt:      time.Now().UTC(),
+		Memo:          memo,
+	}
+	if err := s.store.SaveJournal(ctx, entry); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
+
+// GetAccountBalance computes cumulative debits, credits, and net balance for an account.
+func (s *Service) GetAccountBalance(ctx context.Context, tenantID, account, currency string) (*AccountBalance, error) {
+	tb, err := s.GetTrialBalance(ctx, tenantID, currency)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range tb.Accounts {
+		if a.Account == account {
+			cp := a
+			return &cp, nil
+		}
+	}
+	if currency == "" {
+		currency = "KES"
+	}
+	return &AccountBalance{Account: account, Currency: currency}, nil
+}
+
+// GetTrialBalance sums all ledger postings and confirms TotalDebits == TotalCredits.
+func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string) (*TrialBalance, error) {
+	if currency == "" {
+		currency = "KES"
+	}
+	entries, err := s.store.ListJournals(ctx, store.Filter{TenantID: tenantID})
+	if err != nil {
+		return nil, err
+	}
+	agg := map[string]*AccountBalance{}
+	var totD, totC int64
+	for _, j := range entries {
+		for _, l := range j.Lines {
+			cur := l.Currency
+			if cur == "" {
+				cur = "KES"
+			}
+			if !strings.EqualFold(cur, currency) {
+				continue
+			}
+			ab, ok := agg[l.Account]
+			if !ok {
+				ab = &AccountBalance{Account: l.Account, Currency: strings.ToUpper(currency)}
+				agg[l.Account] = ab
+			}
+			ab.DebitsCents += l.DebitCents
+			ab.CreditsCents += l.CreditCents
+			ab.NetCents = ab.DebitsCents - ab.CreditsCents
+			totD += l.DebitCents
+			totC += l.CreditCents
+		}
+	}
+	accounts := make([]AccountBalance, 0, len(agg))
+	for _, a := range agg {
+		accounts = append(accounts, *a)
+	}
+	sort.Slice(accounts, func(i, j int) bool { return accounts[i].Account < accounts[j].Account })
+	return &TrialBalance{
+		TenantID: tenantID, Currency: strings.ToUpper(currency),
+		Balanced: totD == totC, TotalDebits: totD, TotalCredits: totC, Accounts: accounts,
+	}, nil
+}

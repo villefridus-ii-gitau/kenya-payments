@@ -1,0 +1,9 @@
+bin/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+.DS_Store
+.pytest_cache/
+__pycache__/
+node_modules/

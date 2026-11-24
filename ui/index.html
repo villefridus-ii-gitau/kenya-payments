@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Kenya Payments Studio</title>
+<style>
+  :root { --bg: #0b1320; --card: #162235; --accent: #22c55e; --text: #f8fafc; --muted: #94a3b8; }
+  body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; }
+  h1 { margin: 0 0 6px; font-size: 1.5rem; }
+  p.sub { color: var(--muted); margin: 0 0 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1px solid #2a3c58; border-radius: 10px; padding: 16px; }
+  label { display: block; font-size: 0.82rem; color: var(--muted); margin: 8px 0 4px; }
+  input { width: 100%; box-sizing: border-box; background: #0b1320; color: var(--text); border: 1px solid #2a3c58; border-radius: 6px; padding: 8px; }
+  button { margin-top: 12px; background: var(--accent); color: #052e16; font-weight: 700; border: none; border-radius: 6px; padding: 9px 14px; cursor: pointer; }
+  pre { background: #020617; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 0.8rem; max-height: 260px; }
+</style>
+</head>
+<body>
+  <h1>Kenya Payments Studio</h1>
+  <p class="sub">Safaricom M-Pesa STK/B2C, Card Checkout, KRA VAT Invoices &amp; Double-Entry Ledger</p>
+  <div class="grid">
+    <div class="card">
+      <h3>Initiate M-Pesa STK Push</h3>
+      <label>Tenant</label><input id="tenant" value="gck" />
+      <label>Phone (07xx / +254xx)</label><input id="phone" value="0712345678" />
+      <label>Order Reference</label><input id="ord" value="ORD-1001" />
+      <label>Amount (KES cents)</label><input id="amt" type="number" value="150000" />
+      <button onclick="stkPush()">Send STK Push</button>
+    </div>
+    <div class="card">
+      <h3>Ledger, Audit &amp; Compliance Verify</h3>
+      <button onclick="trialBal()">Inspect Trial Balance</button>
+      <button onclick="verifyAudit()" style="margin-left:8px;">Verify Audit Chain</button>
+      <button onclick="runVerify()" style="margin-left:8px;">Run End-to-End Verify</button>
+    </div>
+  </div>
+  <h3>Response Output</h3>
+  <pre id="out">Ready.</pre>
+<script>
+const base = window.location.pathname.replace(/\/ui\/.*$/, '').replace(/\/$/, '');
+const out = (v) => document.getElementById('out').textContent = typeof v === 'string' ? v : JSON.stringify(v, null, 2);
+async function call(path, opts) {
+  const res = await fetch(base + path, opts);
+  out(await res.json());
+}
+function stkPush() {
+  call('/v1/payments/stk-push', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      tenant_id: document.getElementById('tenant').value,
+      phone: document.getElementById('phone').value,
+      order_reference: document.getElementById('ord').value,
+      amount_cents: Number(document.getElementById('amt').value),
+      platform_fee_bps: 500, beneficiary_account: 'escrow:caregiver'
+    })
+  });
+}
+function trialBal() {
+  call('/v1/ledger/trial-balance?tenant_id=' + encodeURIComponent(document.getElementById('tenant').value));
+}
+function verifyAudit() {
+  call('/v1/audit/verify?tenant_id=' + encodeURIComponent(document.getElementById('tenant').value));
+}
+function runVerify() {
+  call('/v1/verify/run', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ tenant_id: document.getElementById('tenant').value }) });
+}
+</script>
+</body>
+</html>

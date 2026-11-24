@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kenya-payments"
+version = "0.1.0"
+description = "Zero-dependency Python SDK for Kenya Payments (M-Pesa Daraja, Double-Entry Ledger, KRA VAT, Reconciliation)"
+requires-python = ">=3.9"
+dependencies = []
