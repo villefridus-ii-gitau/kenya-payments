@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"time"
 
 	"github.com/kenya-payments/kenya-payments/audit"
@@ -81,7 +82,9 @@ func (s *Service) Reconcile(ctx context.Context, tenantID, provider string, line
 	}
 
 	b := make([]byte, 8)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return nil, fmt.Errorf("secure random reconciliation ID generation failed: %w", err)
+	}
 	rep := &store.ReconciliationReport{
 		ID: "rec_" + hex.EncodeToString(b), TenantID: tenantID, Provider: provider,
 		MatchedCount: matched, MismatchCount: mismatch,

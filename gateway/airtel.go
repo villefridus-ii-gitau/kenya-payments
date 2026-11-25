@@ -1,45 +1,123 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kenya-payments/kenya-payments/money"
 )
 
+// AirtelConfig configures the Airtel Money Kenya Open API adapter.
 type AirtelConfig struct {
-	BaseURL string
-	Token   string
-	Timeout time.Duration
+	BaseURL       string
+	Token         string // static access token (useful for tests/sandbox)
+	ClientID      string // used to fetch an OAuth token when Token is empty
+	ClientSecret  string
+	TokenURL      string // defaults to <BaseURL>/auth/v1/token?grant_type=client_credentials
+	WebhookSecret string // verifies Airtel callback HMACs; empty disables the endpoint
+	Timeout       time.Duration
 }
 
 type AirtelMoney struct {
-	cfg    AirtelConfig
-	client *http.Client
+	cfg        AirtelConfig
+	client     *http.Client
+	mu         sync.Mutex
+	cachedTok  string
+	tokExpires time.Time
 }
 
 func NewAirtelMoney(cfg AirtelConfig) *AirtelMoney {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
-	return &AirtelMoney{cfg: cfg, client: &http.Client{Timeout: cfg.Timeout}}
+	return &AirtelMoney{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
 }
 
 func (a *AirtelMoney) Name() string { return "airtel_money_ke" }
 
+// getOAuthToken returns the configured static token or a cached OAuth token.
+// Airtel requires client credentials on the token exchange; both Basic auth and
+// X-Client-ID/X-Client-Secret headers are sent for provider compatibility.
+func (a *AirtelMoney) getOAuthToken(ctx context.Context) (string, error) {
+	if a.cfg.Token != "" {
+		return a.cfg.Token, nil
+	}
+	a.mu.Lock()
+	if a.cachedTok != "" && time.Now().Before(a.tokExpires) {
+		tok := a.cachedTok
+		a.mu.Unlock()
+		return tok, nil
+	}
+	a.mu.Unlock()
+	if a.cfg.ClientID == "" || a.cfg.ClientSecret == "" {
+		return "", fmt.Errorf("Airtel Money requires Token or ClientID/ClientSecret")
+	}
+	endpoint := a.cfg.TokenURL
+	if endpoint == "" {
+		endpoint = strings.TrimRight(a.cfg.BaseURL, "/") + "/auth/v1/token?grant_type=client_credentials"
+	}
+	var out struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	ref, err := uuid4()
+	if err != nil {
+		return "", err
+	}
+	if err := doJSON(ctx, a.client, "POST", endpoint, nil, map[string]string{
+		"X-Client-ID":     a.cfg.ClientID,
+		"X-Client-Secret": a.cfg.ClientSecret,
+		"Authorization":   "Basic " + basicAuth(a.cfg.ClientID, a.cfg.ClientSecret),
+		"X-Reference-Id":  ref,
+	}, &out); err != nil {
+		return "", err
+	}
+	if out.AccessToken == "" {
+		return "", fmt.Errorf("invalid Airtel OAuth response: missing access_token")
+	}
+	ttl := time.Duration(out.ExpiresIn) * time.Second
+	if ttl <= 60*time.Second {
+		ttl = 50 * time.Minute
+	} else {
+		ttl -= 60 * time.Second // renew early
+	}
+	a.mu.Lock()
+	a.cachedTok, a.tokExpires = out.AccessToken, time.Now().Add(ttl)
+	a.mu.Unlock()
+	return out.AccessToken, nil
+}
+
+func (a *AirtelMoney) do(ctx context.Context, method, path string, payload any, out any) error {
+	token, err := a.getOAuthToken(ctx)
+	if err != nil {
+		return err
+	}
+	ref, err := uuid4()
+	if err != nil {
+		return err
+	}
+	return doJSON(ctx, a.client, method, strings.TrimRight(a.cfg.BaseURL, "/")+path, payload, map[string]string{
+		"Authorization":  "Bearer " + token,
+		"X-Reference-Id": ref,
+	}, out)
+}
+
+// InitiateSTKPush (Airtel Money collection) sends an USSD prompt to the
+// subscriber. AmountKES is expressed in whole KES as in the Daraja adapter.
 func (a *AirtelMoney) InitiateSTKPush(ctx context.Context, req STKRequest) (*STKResponse, error) {
 	msisdn, err := money.NormalizeKenyanMSISDN(req.MSISDN)
 	if err != nil {
 		return nil, err
 	}
+	if req.AmountKES <= 0 {
+		return nil, fmt.Errorf("positive AmountKES is required")
+	}
 	local9 := strings.TrimPrefix(msisdn, "254")
-	payload, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"reference": req.AccountRef,
 		"subscriber": map[string]any{
 			"country": "KE", "currency": "KES", "msisdn": local9,
@@ -47,26 +125,12 @@ func (a *AirtelMoney) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 		"transaction": map[string]any{
 			"amount": req.AmountKES, "country": "KE", "currency": "KES", "id": req.PaymentID,
 		},
-	})
-	endpoint := strings.TrimRight(a.cfg.BaseURL, "/") + "/merchant/v1/payments/"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
+	}
+	if err := a.do(ctx, "POST", "/merchant/v1/payments/", payload, nil); err != nil {
 		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if a.cfg.Token != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.Token)
-	}
-	resp, err := a.client.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Airtel Money HTTP %d: %s", resp.StatusCode, string(raw))
 	}
 	return &STKResponse{
-		Provider: "airtel_money_ke", CheckoutRequestID: "airtel_" + req.PaymentID, CustomerMessage: "Approve Airtel Money PIN",
+		Provider: "airtel_money_ke", CheckoutRequestID: "airtel_" + req.PaymentID,
+		MerchantRequestID: req.AccountRef, CustomerMessage: "Approve Airtel Money PIN",
 	}, nil
 }

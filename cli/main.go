@@ -166,7 +166,7 @@ func printUsage() {
 	fmt.Println(`kenya-payments — M-Pesa Daraja, Double-Entry Ledger & KRA VAT SDK CLI
 
 Usage:
-  kenya-payments routes [--category all|system|payments|invoices|payouts|ledger|reconcile|webhooks|audit]
+  kenya-payments routes [--category all|system|payments|invoices|payouts|ledger|reconcile|mpesa|airtel|webhooks|audit]
   kenya-payments migrate --db-dialect sqlite --db-dsn payments.db --table-prefix kp_
   kenya-payments stk-push --phone 0712345678 --order ORD-1 --amount-cents 150000
   kenya-payments trial-balance --db-dialect sqlite --db-dsn payments.db --tenant gck

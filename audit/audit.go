@@ -57,8 +57,12 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 	if outcome == "" {
 		outcome = "ok"
 	}
+	id, err := randID("aud")
+	if err != nil {
+		return nil, err
+	}
 	entry := &store.AuditEntry{
-		Sequence: seq, ID: randID("aud"), TenantID: ev.TenantID,
+		Sequence: seq, ID: id, TenantID: ev.TenantID,
 		Timestamp: time.Now().UTC(), ActorID: ev.ActorID, Action: ev.Action,
 		ResourceType: ev.ResourceType, ResourceID: ev.ResourceID, Outcome: outcome,
 		PrevHash: prevHash, RedactedDetails: redaction.RedactMap(ev.Details),
@@ -126,7 +130,7 @@ func hashEntry(e *store.AuditEntry) string {
 	}{
 		Sequence: e.Sequence, ID: e.ID, TenantID: e.TenantID,
 		Timestamp: e.Timestamp.UTC().Format(time.RFC3339Nano),
-		ActorID: e.ActorID, Action: e.Action, ResourceType: e.ResourceType,
+		ActorID:   e.ActorID, Action: e.Action, ResourceType: e.ResourceType,
 		ResourceID: e.ResourceID, Outcome: e.Outcome, PrevHash: e.PrevHash,
 		RedactedDetails: e.RedactedDetails,
 	})
@@ -134,8 +138,11 @@ func hashEntry(e *store.AuditEntry) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func randID(prefix string) string {
+// randID fails rather than silently emitting a predictable audit ID.
+func randID(prefix string) (string, error) {
 	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return prefix + "_" + hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("secure random audit ID generation failed: %w", err)
+	}
+	return prefix + "_" + hex.EncodeToString(b), nil
 }

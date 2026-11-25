@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -46,7 +45,7 @@ func NewMpesaDaraja(cfg MpesaConfig) *MpesaDaraja {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
-	return &MpesaDaraja{cfg: cfg, client: &http.Client{Timeout: cfg.Timeout}}
+	return &MpesaDaraja{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
 }
 
 func (m *MpesaDaraja) Name() string { return "mpesa_daraja" }
@@ -80,15 +79,18 @@ func (m *MpesaDaraja) getOAuthToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := readProviderResponse(resp.Body)
+	if err != nil {
+		return "", err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("Daraja OAuth HTTP %d: %s", resp.StatusCode, string(raw))
+		return "", fmt.Errorf("Daraja OAuth HTTP %d: %s", resp.StatusCode, errorBody(raw))
 	}
 	var out struct {
 		AccessToken string `json:"access_token"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || out.AccessToken == "" {
-		return "", fmt.Errorf("invalid Daraja OAuth response: %s", string(raw))
+		return "", fmt.Errorf("invalid Daraja OAuth response: %s", errorBody(raw))
 	}
 
 	m.mu.Lock()
@@ -137,9 +139,12 @@ func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := readProviderResponse(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Daraja STK HTTP %d: %s", resp.StatusCode, string(raw))
+		return nil, fmt.Errorf("Daraja STK HTTP %d: %s", resp.StatusCode, errorBody(raw))
 	}
 	var out struct {
 		MerchantRequestID   string `json:"MerchantRequestID"`
@@ -204,9 +209,12 @@ func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := readProviderResponse(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Daraja B2C HTTP %d: %s", resp.StatusCode, string(raw))
+		return nil, fmt.Errorf("Daraja B2C HTTP %d: %s", resp.StatusCode, errorBody(raw))
 	}
 	var out struct {
 		ConversationID           string `json:"ConversationID"`

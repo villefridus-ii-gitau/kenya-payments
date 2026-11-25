@@ -239,6 +239,48 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 	}
 	record("Hash-chained financial audit integrity", err, "SHA-256 chain valid")
 
+	// 9. Daraja C2B URL registration and STK Push query (mock provider by default).
+	code, _, err = r.call(ctx, http.MethodPost, baseURL+routes.PathMpesaC2BRegister, map[string]any{
+		"tenant_id": r.opts.TenantID, "short_code": "174379", "confirmation_url": "https://cb.ke/confirm",
+	})
+	if err == nil && code != 201 {
+		err = fmt.Errorf("C2B registration failed: %d", code)
+	}
+	record("Daraja C2B URL registration", err, "confirmation URL registered")
+
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathMpesaSTKQuery, map[string]any{
+		"tenant_id": r.opts.TenantID, "checkout_request_id": "ws_CO_VERIFY",
+	})
+	if err == nil && (code != 200 || !jsonBoolField(body, "settled")) {
+		err = fmt.Errorf("STK query failed: %d %s", code, string(body))
+	}
+	record("Daraja STK Push query", err, "settled=true")
+
+	// 10. Airtel Money collection, transaction status and wallet balance.
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathAirtelSTK, map[string]any{
+		"tenant_id": r.opts.TenantID, "order_reference": "AIR-VER-1", "phone": "0712345678", "amount_cents": 10000,
+	})
+	if err == nil && code != 201 {
+		err = fmt.Errorf("Airtel STK failed: %d %s", code, string(body))
+	}
+	record("Airtel Money collection", err, "STK prompt sent")
+
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathAirtelStatus, map[string]any{
+		"tenant_id": r.opts.TenantID, "msisdn": "0712345678", "transaction_id": "AIR-VER-1",
+	})
+	if err == nil && (code != 200 || jsonStringField(body, "status") == "") {
+		err = fmt.Errorf("Airtel status failed: %d %s", code, string(body))
+	}
+	record("Airtel Money transaction status", err, "queried")
+
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathAirtelBalance, map[string]any{
+		"tenant_id": r.opts.TenantID, "msisdn": "0712345678",
+	})
+	if err == nil && (code != 200 || jsonStringField(body, "currency") != "KES") {
+		err = fmt.Errorf("Airtel balance failed: %d %s", code, string(body))
+	}
+	record("Airtel Money wallet balance", err, "KES")
+
 	return rep, nil
 }
 

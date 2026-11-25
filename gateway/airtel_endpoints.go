@@ -1,0 +1,218 @@
+package gateway
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/kenya-payments/kenya-payments/money"
+)
+
+// AirtelTransactionStatus is the normalized result of an Airtel transaction query.
+type AirtelTransactionStatus struct {
+	TransactionID string `json:"transaction_id"`
+	Status        string `json:"status"`
+	AmountCents   int64  `json:"amount_cents"`
+	Currency      string `json:"currency"`
+	MSISDN        string `json:"msisdn"`
+	ResultCode    string `json:"result_code"`
+}
+
+// QueryTransaction retrieves the state of a collection or disbursement.
+func (a *AirtelMoney) QueryTransaction(ctx context.Context, msisdn, transactionID string) (*AirtelTransactionStatus, error) {
+	if strings.TrimSpace(transactionID) == "" {
+		return nil, fmt.Errorf("transaction ID is required")
+	}
+	phone, err := money.NormalizeKenyanMSISDN(msisdn)
+	if err != nil {
+		return nil, err
+	}
+	path := fmt.Sprintf("/query/v1/wallets/%s/transactions/%s", url.PathEscape(phone), url.PathEscape(transactionID))
+	var out struct {
+		Transaction struct {
+			ID         any    `json:"id"`
+			Status     string `json:"status"`
+			Amount     any    `json:"amount"`
+			Currency   string `json:"currency"`
+			ResultCode any    `json:"resultCode"`
+			MSISDN     string `json:"msisdn"`
+		} `json:"transaction"`
+		Status     string `json:"status"`
+		Amount     any    `json:"amount"`
+		Currency   string `json:"currency"`
+		ResultCode any    `json:"resultCode"`
+	}
+	if err := a.do(ctx, "GET", path, nil, &out); err != nil {
+		return nil, err
+	}
+	tx := out.Transaction
+	id := fmt.Sprint(firstNonNil(tx.ID, transactionID))
+	status := firstNonEmpty(tx.Status, out.Status)
+	amountRaw := ""
+	if tx.Amount != nil {
+		amountRaw = fmt.Sprint(tx.Amount)
+	} else if out.Amount != nil {
+		amountRaw = fmt.Sprint(out.Amount)
+	}
+	amount, _ := parseKESAmountToCents(amountRaw)
+	return &AirtelTransactionStatus{
+		TransactionID: id, Status: status, AmountCents: amount,
+		Currency: firstNonEmpty(tx.Currency, out.Currency, "KES"),
+		MSISDN:   firstNonEmpty(tx.MSISDN, phone), ResultCode: fmt.Sprint(firstNonNil(tx.ResultCode, out.ResultCode)),
+	}, nil
+}
+
+// AirtelBalanceResponse reports a subscriber wallet balance.
+type AirtelBalanceResponse struct {
+	MSISDN       string `json:"msisdn"`
+	Currency     string `json:"currency"`
+	BalanceCents int64  `json:"balance_cents"`
+}
+
+// QueryBalance reads a wallet balance from Airtel Money.
+func (a *AirtelMoney) QueryBalance(ctx context.Context, msisdn string) (*AirtelBalanceResponse, error) {
+	phone, err := money.NormalizeKenyanMSISDN(msisdn)
+	if err != nil {
+		return nil, err
+	}
+	path := fmt.Sprintf("/query/v1/wallets/%s/balance", url.PathEscape(phone))
+	var out struct {
+		Balance     any    `json:"balance"`
+		Currency    string `json:"currency"`
+		BalanceInfo struct {
+			Balance  any    `json:"balance"`
+			Currency string `json:"currency"`
+		} `json:"balanceInfo"`
+	}
+	if err := a.do(ctx, "GET", path, nil, &out); err != nil {
+		return nil, err
+	}
+	raw := out.Balance
+	if raw == nil {
+		raw = out.BalanceInfo.Balance
+	}
+	amount, _ := parseKESAmountToCents(fmt.Sprint(raw))
+	return &AirtelBalanceResponse{
+		MSISDN: phone, Currency: firstNonEmpty(out.Currency, out.BalanceInfo.Currency, "KES"),
+		BalanceCents: amount,
+	}, nil
+}
+
+type AirtelRefundRequest struct {
+	TenantID              string `json:"tenant_id"`
+	OriginalTransactionID string `json:"original_transaction_id"`
+	AmountCents           int64  `json:"amount_cents"`
+	MSISDN                string `json:"msisdn"`
+	Remarks               string `json:"remarks"`
+}
+
+type AirtelRefundResponse struct {
+	TransactionID string `json:"transaction_id"`
+	ReferenceID   string `json:"reference_id"`
+	Status        string `json:"status"`
+	AmountCents   int64  `json:"amount_cents"`
+}
+
+// Refund reverses an Airtel collection (the Airtel equivalent of a reversal).
+func (a *AirtelMoney) Refund(ctx context.Context, req AirtelRefundRequest) (*AirtelRefundResponse, error) {
+	if strings.TrimSpace(req.OriginalTransactionID) == "" {
+		return nil, fmt.Errorf("original transaction ID is required")
+	}
+	if req.AmountCents <= 0 {
+		return nil, fmt.Errorf("positive refund amount is required")
+	}
+	ref, err := uuid4()
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]any{
+		"transaction": map[string]any{
+			"originalTransactionId": req.OriginalTransactionID,
+			"amount":                amountStringFromCents(req.AmountCents),
+			"currency":              "KES",
+			"id":                    ref,
+		},
+	}
+	if req.MSISDN != "" {
+		phone, err := money.NormalizeKenyanMSISDN(req.MSISDN)
+		if err != nil {
+			return nil, err
+		}
+		payload["subscriber"] = map[string]any{"msisdn": strings.TrimPrefix(phone, "254"), "country": "KE", "currency": "KES"}
+	}
+	if err := a.do(ctx, "POST", "/merchant/v1/refund/", payload, nil); err != nil {
+		return nil, err
+	}
+	return &AirtelRefundResponse{
+		TransactionID: req.OriginalTransactionID, ReferenceID: ref,
+		Status: "pending", AmountCents: req.AmountCents,
+	}, nil
+}
+
+// Reverse is an alias for Refund so Airtel satisfies reversal-oriented callers.
+func (a *AirtelMoney) Reverse(ctx context.Context, req AirtelRefundRequest) (*AirtelRefundResponse, error) {
+	return a.Refund(ctx, req)
+}
+
+type AirtelPayoutRequest struct {
+	TenantID       string `json:"tenant_id"`
+	PayoutID       string `json:"payout_id"`
+	RecipientID    string `json:"recipient_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	SourceAccount  string `json:"source_account"`
+	MSISDN         string `json:"msisdn"`
+	AmountCents    int64  `json:"amount_cents"`
+	Remarks        string `json:"remarks"`
+}
+
+type AirtelPayoutResponse struct {
+	TransactionID string `json:"transaction_id"`
+	ReferenceID   string `json:"reference_id"`
+	Status        string `json:"status"`
+	AmountCents   int64  `json:"amount_cents"`
+}
+
+// Disburse performs an Airtel Money B2C payout.
+func (a *AirtelMoney) Disburse(ctx context.Context, req AirtelPayoutRequest) (*AirtelPayoutResponse, error) {
+	phone, err := money.NormalizeKenyanMSISDN(req.MSISDN)
+	if err != nil {
+		return nil, err
+	}
+	if req.AmountCents <= 0 {
+		return nil, fmt.Errorf("positive disbursement amount is required")
+	}
+	reference := req.PayoutID
+	if reference == "" {
+		reference, err = uuid4()
+		if err != nil {
+			return nil, err
+		}
+	}
+	payload := map[string]any{
+		"payee": map[string]any{
+			"msisdn": strings.TrimPrefix(phone, "254"), "currency": "KES",
+		},
+		"transaction": map[string]any{
+			"amount": amountStringFromCents(req.AmountCents), "id": reference,
+			"currency": "KES", "description": defaultString(req.Remarks, "Payout"),
+		},
+	}
+	if err := a.do(ctx, "POST", "/payments/v1/disbursements/", payload, nil); err != nil {
+		return nil, err
+	}
+	return &AirtelPayoutResponse{
+		TransactionID: reference, ReferenceID: reference,
+		Status: "pending", AmountCents: req.AmountCents,
+	}, nil
+}
+
+// ParseCallback normalizes an Airtel callback payload.
+func (a *AirtelMoney) ParseCallback(raw []byte) (*AirtelCallback, error) {
+	return ParseAirtelCallback(raw)
+}
+
+// VerifyCallback validates the Airtel callback HMAC in constant time.
+func (a *AirtelMoney) VerifyCallback(raw []byte, signature string) bool {
+	return VerifyAirtelWebhookSignature(a.cfg.WebhookSecret, raw, signature)
+}

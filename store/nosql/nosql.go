@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/kenya-payments/kenya-payments/store"
@@ -20,6 +21,16 @@ type CollectionStore interface {
 type Store struct {
 	col CollectionStore
 	mu  sync.RWMutex
+
+	// Secondary indexes make point lookups O(1) instead of scanning and
+	// unmarshalling the whole payments collection. Scans remain as fallbacks.
+	checkoutIndex sync.Map // checkoutRequestID -> "tenant::id"
+	orderIndex    sync.Map // tenant+"\x00"+orderRef -> "tenant::id"
+	idemIndex     sync.Map // tenant+"\x00"+idempotencyKey -> "tenant::id"
+}
+
+func indexKey(parts ...string) string {
+	return strings.Join(parts, "\x00")
 }
 
 func New(col CollectionStore) *Store { return &Store{col: col} }
@@ -33,7 +44,20 @@ func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, _ := json.Marshal(p)
-	return s.col.Put(ctx, "payments", p.TenantID+"::"+p.ID, b)
+	key := p.TenantID + "::" + p.ID
+	if err := s.col.Put(ctx, "payments", key, b); err != nil {
+		return err
+	}
+	if p.CheckoutRequestID != "" {
+		s.checkoutIndex.Store(p.CheckoutRequestID, key)
+	}
+	if p.OrderReference != "" {
+		s.orderIndex.Store(indexKey(p.TenantID, p.OrderReference), key)
+	}
+	if p.IdempotencyKey != "" {
+		s.idemIndex.Store(indexKey(p.TenantID, p.IdempotencyKey), key)
+	}
+	return nil
 }
 
 func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.PaymentIntent, error) {
@@ -52,12 +76,19 @@ func (s *Store) GetPaymentByIdempotencyKey(ctx context.Context, tenantID, key st
 	if key == "" {
 		return nil, store.ErrNotFound
 	}
+	idxKey := indexKey(tenantID, key)
+	if rowKey, ok := s.idemIndex.Load(idxKey); ok {
+		if p, err := s.GetPayment(ctx, tenantID, strings.TrimPrefix(rowKey.(string), tenantID+"::")); err == nil && p.IdempotencyKey == key {
+			return p, nil
+		}
+	}
 	list, err := s.ListPayments(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range list {
 		if p.IdempotencyKey == key {
+			s.idemIndex.Store(idxKey, p.TenantID+"::"+p.ID)
 			return p, nil
 		}
 	}
@@ -68,12 +99,21 @@ func (s *Store) GetPaymentByCheckoutRequestID(ctx context.Context, cid string) (
 	if cid == "" {
 		return nil, store.ErrNotFound
 	}
+	if rowKey, ok := s.checkoutIndex.Load(cid); ok {
+		parts := strings.SplitN(rowKey.(string), "::", 2)
+		if len(parts) == 2 {
+			if p, err := s.GetPayment(ctx, parts[0], parts[1]); err == nil && p.CheckoutRequestID == cid {
+				return p, nil
+			}
+		}
+	}
 	list, err := s.ListPayments(ctx, store.Filter{})
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range list {
 		if p.CheckoutRequestID == cid {
+			s.checkoutIndex.Store(cid, p.TenantID+"::"+p.ID)
 			return p, nil
 		}
 	}
@@ -84,12 +124,19 @@ func (s *Store) GetPaymentByOrderRef(ctx context.Context, tenantID, orderRef str
 	if orderRef == "" {
 		return nil, store.ErrNotFound
 	}
+	idxKey := indexKey(tenantID, orderRef)
+	if rowKey, ok := s.orderIndex.Load(idxKey); ok {
+		if p, err := s.GetPayment(ctx, tenantID, strings.TrimPrefix(rowKey.(string), tenantID+"::")); err == nil && p.TenantID == tenantID && p.OrderReference == orderRef {
+			return p, nil
+		}
+	}
 	list, err := s.ListPayments(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range list {
 		if p.OrderReference == orderRef {
+			s.orderIndex.Store(idxKey, p.TenantID+"::"+p.ID)
 			return p, nil
 		}
 	}

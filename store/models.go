@@ -27,32 +27,32 @@ const (
 
 // PaymentIntent records an inbound customer payment across M-Pesa, Airtel, Card, or Bank.
 type PaymentIntent struct {
-	ID                  string         `json:"id"`
-	TenantID            string         `json:"tenant_id"`
-	IdempotencyKey      string         `json:"idempotency_key,omitempty"`
-	OrderReference      string         `json:"order_reference"`
-	InvoiceID           string         `json:"invoice_id,omitempty"`
-	Rail                PaymentRail    `json:"rail"`
-	Provider            string         `json:"provider"`
-	Currency            string         `json:"currency"`
-	AmountCents         int64          `json:"amount_cents"`
-	PlatformFeeBps      int            `json:"platform_fee_bps,omitempty"`
-	PlatformFeeCents    int64          `json:"platform_fee_cents,omitempty"`
-	BeneficiaryCents    int64          `json:"beneficiary_cents,omitempty"`
-	BeneficiaryAccount  string         `json:"beneficiary_account,omitempty"`
-	CustomerPhone       string         `json:"customer_phone,omitempty"`
-	CustomerEmail       string         `json:"customer_email,omitempty"`
-	CheckoutRequestID   string         `json:"checkout_request_id,omitempty"`
-	MerchantRequestID   string         `json:"merchant_request_id,omitempty"`
-	ExternalRef         string         `json:"external_ref,omitempty"` // M-Pesa Receipt / Card Auth Ref
-	CheckoutURL         string         `json:"checkout_url,omitempty"`
-	Status              PaymentStatus  `json:"status"`
-	FailureReason       string         `json:"failure_reason,omitempty"`
-	PaidAt              *time.Time     `json:"paid_at,omitempty"`
-	RefundedAt          *time.Time     `json:"refunded_at,omitempty"`
-	CreatedAt           time.Time      `json:"created_at"`
-	UpdatedAt           time.Time      `json:"updated_at"`
-	Metadata            map[string]any `json:"metadata,omitempty"`
+	ID                 string         `json:"id"`
+	TenantID           string         `json:"tenant_id"`
+	IdempotencyKey     string         `json:"idempotency_key,omitempty"`
+	OrderReference     string         `json:"order_reference"`
+	InvoiceID          string         `json:"invoice_id,omitempty"`
+	Rail               PaymentRail    `json:"rail"`
+	Provider           string         `json:"provider"`
+	Currency           string         `json:"currency"`
+	AmountCents        int64          `json:"amount_cents"`
+	PlatformFeeBps     int            `json:"platform_fee_bps,omitempty"`
+	PlatformFeeCents   int64          `json:"platform_fee_cents,omitempty"`
+	BeneficiaryCents   int64          `json:"beneficiary_cents,omitempty"`
+	BeneficiaryAccount string         `json:"beneficiary_account,omitempty"`
+	CustomerPhone      string         `json:"customer_phone,omitempty"`
+	CustomerEmail      string         `json:"customer_email,omitempty"`
+	CheckoutRequestID  string         `json:"checkout_request_id,omitempty"`
+	MerchantRequestID  string         `json:"merchant_request_id,omitempty"`
+	ExternalRef        string         `json:"external_ref,omitempty"` // M-Pesa Receipt / Card Auth Ref
+	CheckoutURL        string         `json:"checkout_url,omitempty"`
+	Status             PaymentStatus  `json:"status"`
+	FailureReason      string         `json:"failure_reason,omitempty"`
+	PaidAt             *time.Time     `json:"paid_at,omitempty"`
+	RefundedAt         *time.Time     `json:"refunded_at,omitempty"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+	Metadata           map[string]any `json:"metadata,omitempty"`
 }
 
 // InvoiceLine captures a billable line item for Kenya VAT / medical VAT-exempt billing.

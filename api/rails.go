@@ -1,0 +1,343 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/kenya-payments/kenya-payments/engine"
+	"github.com/kenya-payments/kenya-payments/gateway"
+	"github.com/kenya-payments/kenya-payments/money"
+	"github.com/kenya-payments/kenya-payments/routes"
+	"github.com/kenya-payments/kenya-payments/store"
+)
+
+func (s *Server) registerRailRoutes() {
+	s.mux.HandleFunc(routes.PathMpesaSTKQuery, s.handleMpesaSTKQuery)
+	s.mux.HandleFunc(routes.PathMpesaC2BRegister, s.handleMpesaC2BRegister)
+	s.mux.HandleFunc(routes.PathMpesaC2BSimulate, s.handleMpesaC2BSimulate)
+	s.mux.HandleFunc(routes.PathMpesaB2B, s.handleMpesaB2B)
+	s.mux.HandleFunc(routes.PathMpesaReversal, s.handleMpesaReversal)
+	s.mux.HandleFunc(routes.PathMpesaStatus, s.handleMpesaStatus)
+	s.mux.HandleFunc(routes.PathMpesaBalance, s.handleMpesaBalance)
+	s.mux.HandleFunc(routes.PathAirtelSTK, s.handleAirtelSTK)
+	s.mux.HandleFunc(routes.PathAirtelPayout, s.handleAirtelPayout)
+	s.mux.HandleFunc(routes.PathAirtelRefund, s.handleAirtelRefund)
+	s.mux.HandleFunc(routes.PathAirtelStatus, s.handleAirtelStatus)
+	s.mux.HandleFunc(routes.PathAirtelBalance, s.handleAirtelBalance)
+	s.mux.HandleFunc(routes.PathWebhookMpesaC2B, s.handleMpesaC2BWebhook)
+	s.mux.HandleFunc(routes.PathWebhookMpesaB2C, s.handleMpesaB2CWebhook)
+	s.mux.HandleFunc(routes.PathWebhookMpesaRev, s.handleMpesaReversalWebhook)
+	s.mux.HandleFunc(routes.PathWebhookAirtel, s.handleAirtelWebhook)
+}
+
+// authorizedMpesa applies the optional shared-secret/HMAC gate to every M-Pesa
+// webhook, not just STK callbacks.
+func (s *Server) authorizedMpesa(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+	secret := s.Hub.MpesaWebhookSecret
+	if secret == "" {
+		return true
+	}
+	if sig := r.Header.Get("X-KP-Webhook-Signature"); sig != "" {
+		if !gateway.VerifyCardWebhookSignature(secret, raw, sig) {
+			writeError(w, http.StatusUnauthorized, "invalid webhook HMAC signature")
+			return false
+		}
+		return true
+	}
+	if !gateway.VerifySharedSecret(secret, r.Header.Get("X-KP-Webhook-Token")) {
+		writeError(w, http.StatusUnauthorized, "invalid webhook shared token")
+		return false
+	}
+	return true
+}
+
+func railStatus(err error) int {
+	if errors.Is(err, money.ErrInvalidAmount) || errors.Is(err, money.ErrInvalidKenyanPhone) {
+		return http.StatusUnprocessableEntity
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return http.StatusNotFound
+	}
+	return http.StatusBadRequest
+}
+
+func (s *Server) handleMpesaSTKQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var body struct {
+		TenantID          string `json:"tenant_id"`
+		CheckoutRequestID string `json:"checkout_request_id"`
+	}
+	if !s.decodeJSON(w, r, &body) {
+		return
+	}
+	res, err := s.Hub.Engine.QuerySTKPush(r.Context(), body.TenantID, body.CheckoutRequestID)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleMpesaC2BRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req gateway.C2BRegisterRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.Hub.Engine.RegisterC2BURLs(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleMpesaC2BSimulate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req gateway.C2BSimulateRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.Hub.Engine.SimulateC2B(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleMpesaB2B(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req gateway.B2BRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.Hub.Engine.InitiateB2B(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleMpesaReversal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req gateway.ReversalRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.Hub.Engine.ReversePayment(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleMpesaStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req gateway.TransactionStatusRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.Hub.Engine.TransactionStatus(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleMpesaBalance(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req gateway.AccountBalanceRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.Hub.Engine.AccountBalance(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAirtelSTK(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req engine.STKPushRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	req.Rail = store.RailAirtelMoney
+	pi, err := s.Hub.Engine.InitiateSTKPush(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, pi)
+}
+
+func (s *Server) handleAirtelPayout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req gateway.AirtelPayoutRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	po, err := s.Hub.Engine.InitiateAirtelPayout(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, po)
+}
+
+func (s *Server) handleAirtelRefund(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req gateway.AirtelRefundRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	pi, err := s.Hub.Engine.RefundAirtel(r.Context(), req)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, pi)
+}
+
+func (s *Server) handleAirtelStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var body struct {
+		TenantID      string `json:"tenant_id"`
+		MSISDN        string `json:"msisdn"`
+		TransactionID string `json:"transaction_id"`
+	}
+	if !s.decodeJSON(w, r, &body) {
+		return
+	}
+	res, err := s.Hub.Engine.QueryAirtelTransaction(r.Context(), body.TenantID, body.MSISDN, body.TransactionID)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAirtelBalance(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var body struct {
+		TenantID string `json:"tenant_id"`
+		MSISDN   string `json:"msisdn"`
+	}
+	if !s.decodeJSON(w, r, &body) {
+		return
+	}
+	res, err := s.Hub.Engine.QueryAirtelBalance(r.Context(), body.TenantID, body.MSISDN)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleMpesaC2BWebhook(w http.ResponseWriter, r *http.Request) {
+	s.handleRailCallback(w, r, func(raw []byte) (any, bool, error) {
+		return s.Hub.Engine.HandleC2BCallback(r.Context(), r.URL.Query().Get("tenant_id"), raw)
+	})
+}
+
+func (s *Server) handleMpesaB2CWebhook(w http.ResponseWriter, r *http.Request) {
+	s.handleRailCallback(w, r, func(raw []byte) (any, bool, error) {
+		return s.Hub.Engine.HandleB2CResult(r.Context(), r.URL.Query().Get("tenant_id"), raw)
+	})
+}
+
+func (s *Server) handleMpesaReversalWebhook(w http.ResponseWriter, r *http.Request) {
+	s.handleRailCallback(w, r, func(raw []byte) (any, bool, error) {
+		return s.Hub.Engine.HandleReversalResult(r.Context(), r.URL.Query().Get("tenant_id"), raw)
+	})
+}
+
+func (s *Server) handleAirtelWebhook(w http.ResponseWriter, r *http.Request) {
+	raw, ok := s.readWebhookBody(w, r)
+	if !ok {
+		return
+	}
+	sig := firstHeader(r, "X-Airtel-Signature", "X-Webhook-Signature", "X-KP-Webhook-Signature")
+	if !gateway.VerifyAirtelWebhookSignature(s.Hub.AirtelWebhookSecret, raw, sig) {
+		writeError(w, http.StatusUnauthorized, "invalid webhook HMAC signature")
+		return
+	}
+	pi, replayed, err := s.Hub.Engine.HandleAirtelCallback(r.Context(), r.URL.Query().Get("tenant_id"), raw)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"payment": pi, "replayed": replayed, "received_at": time.Now().UTC()})
+}
+
+func (s *Server) handleRailCallback(w http.ResponseWriter, r *http.Request, handle func([]byte) (any, bool, error)) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	raw, ok := s.readWebhookBody(w, r)
+	if !ok {
+		return
+	}
+	if !s.authorizedMpesa(w, r, raw) {
+		return
+	}
+	value, replayed, err := handle(raw)
+	if err != nil {
+		writeError(w, railStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": value, "replayed": replayed})
+}
+
+func firstHeader(r *http.Request, names ...string) string {
+	for _, name := range names {
+		if v := r.Header.Get(name); v != "" {
+			return v
+		}
+	}
+	return ""
+}

@@ -29,19 +29,22 @@ type STKPushRequest struct {
 	Description        string         `json:"description,omitempty"`
 	IdempotencyKey     string         `json:"idempotency_key,omitempty"`
 	Metadata           map[string]any `json:"metadata,omitempty"`
+	// Rail selects the wallet provider. Defaults to M-Pesa STK; set
+	// store.RailAirtelMoney for Airtel Money collection.
+	Rail store.PaymentRail `json:"rail,omitempty"`
 }
 
 type CardInitRequest struct {
-	TenantID           string         `json:"tenant_id"`
-	OrderReference     string         `json:"order_reference"`
-	InvoiceID          string         `json:"invoice_id,omitempty"`
-	Email              string         `json:"email"`
-	AmountCents        int64          `json:"amount_cents"`
-	Currency           string         `json:"currency,omitempty"`
-	PlatformFeeBps     int            `json:"platform_fee_bps,omitempty"`
-	BeneficiaryAccount string         `json:"beneficiary_account,omitempty"`
-	IdempotencyKey     string         `json:"idempotency_key,omitempty"`
-	CallbackURL        string         `json:"callback_url,omitempty"`
+	TenantID           string `json:"tenant_id"`
+	OrderReference     string `json:"order_reference"`
+	InvoiceID          string `json:"invoice_id,omitempty"`
+	Email              string `json:"email"`
+	AmountCents        int64  `json:"amount_cents"`
+	Currency           string `json:"currency,omitempty"`
+	PlatformFeeBps     int    `json:"platform_fee_bps,omitempty"`
+	BeneficiaryAccount string `json:"beneficiary_account,omitempty"`
+	IdempotencyKey     string `json:"idempotency_key,omitempty"`
+	CallbackURL        string `json:"callback_url,omitempty"`
 }
 
 type CreateInvoiceRequest struct {
@@ -74,10 +77,60 @@ type Engine struct {
 	stk    gateway.STKProvider
 	b2c    gateway.B2CProvider
 	card   gateway.CardProvider
+	caps   Capabilities
+	mock   *gateway.MockGateway
 }
 
 func New(st store.Store, led *ledger.Service, aud *audit.Logger, stk gateway.STKProvider, b2c gateway.B2CProvider, card gateway.CardProvider) *Engine {
-	return &Engine{store: st, ledger: led, audit: aud, stk: stk, b2c: b2c, card: card}
+	return NewWithCapabilities(st, led, aud, stk, b2c, card, Capabilities{})
+}
+
+// NewWithCapabilities wires the extended M-Pesa and Airtel capability set.
+func NewWithCapabilities(st store.Store, led *ledger.Service, aud *audit.Logger, stk gateway.STKProvider, b2c gateway.B2CProvider, card gateway.CardProvider, caps Capabilities) *Engine {
+	mock := gateway.NewMockGateway()
+	if stk == nil {
+		stk = mock
+	}
+	if b2c == nil {
+		b2c = mock
+	}
+	if card == nil {
+		card = mock
+	}
+	if caps.Airtel == nil {
+		caps.Airtel = mock
+	}
+	if caps.STKQuery == nil {
+		caps.STKQuery = mock
+	}
+	if caps.C2B == nil {
+		caps.C2B = mock
+	}
+	if caps.B2B == nil {
+		caps.B2B = mock
+	}
+	if caps.Reversal == nil {
+		caps.Reversal = mock
+	}
+	if caps.Status == nil {
+		caps.Status = mock
+	}
+	if caps.Balance == nil {
+		caps.Balance = mock
+	}
+	if caps.Disbursement == nil {
+		caps.Disbursement = mock
+	}
+	if caps.Refund == nil {
+		caps.Refund = mock
+	}
+	if caps.AirtelTx == nil {
+		caps.AirtelTx = mock
+	}
+	return &Engine{
+		store: st, ledger: led, audit: aud,
+		stk: stk, b2c: b2c, card: card, caps: caps, mock: mock,
+	}
 }
 
 func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*store.PaymentIntent, error) {
@@ -97,9 +150,17 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 		}
 	}
 
-	payID := randID("pay")
+	payID, err := randID("pay")
+	if err != nil {
+		return nil, err
+	}
 	fee, ben := money.SplitAmount(req.AmountCents, req.PlatformFeeBps)
-	res, err := e.stk.InitiateSTKPush(ctx, gateway.STKRequest{
+	stkProvider := e.stk
+	rail := store.RailMpesaSTK
+	if req.Rail == store.RailAirtelMoney {
+		rail, stkProvider = store.RailAirtelMoney, e.caps.Airtel
+	}
+	res, err := stkProvider.InitiateSTKPush(ctx, gateway.STKRequest{
 		TenantID: req.TenantID, PaymentID: payID, MSISDN: msisdn,
 		AmountKES: (req.AmountCents + 50) / 100, AccountRef: req.OrderReference, Description: req.Description,
 	})
@@ -110,7 +171,7 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 	pi := &store.PaymentIntent{
 		ID: payID, TenantID: req.TenantID, IdempotencyKey: req.IdempotencyKey,
 		OrderReference: req.OrderReference, InvoiceID: req.InvoiceID,
-		Rail: store.RailMpesaSTK, Provider: res.Provider, Currency: "KES",
+		Rail: rail, Provider: res.Provider, Currency: "KES",
 		AmountCents: req.AmountCents, PlatformFeeBps: req.PlatformFeeBps,
 		PlatformFeeCents: fee, BeneficiaryCents: ben, BeneficiaryAccount: req.BeneficiaryAccount,
 		CustomerPhone: msisdn, CheckoutRequestID: res.CheckoutRequestID, MerchantRequestID: res.MerchantRequestID,
@@ -136,7 +197,10 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 	if cur == "" {
 		cur = "KES"
 	}
-	payID := randID("pay")
+	payID, err := randID("pay")
+	if err != nil {
+		return nil, err
+	}
 	res, err := e.card.InitCheckout(ctx, gateway.CardCheckoutRequest{
 		TenantID: req.TenantID, PaymentID: payID, Email: req.Email,
 		AmountCents: req.AmountCents, Currency: cur, Reference: req.OrderReference, CallbackURL: req.CallbackURL,
@@ -182,8 +246,12 @@ func (e *Engine) HandleMpesaSTKCallback(ctx context.Context, rawBody []byte) (*s
 	if err != nil {
 		return nil, false, err
 	}
+	whID, err := randID("wh")
+	if err != nil {
+		return nil, false, err
+	}
 	_ = e.store.SaveWebhookEvent(ctx, &store.WebhookRecord{
-		ID: randID("wh"), TenantID: pi.TenantID, Provider: "mpesa_stk", EventKey: eventKey, ReceivedAt: time.Now().UTC(),
+		ID: whID, TenantID: pi.TenantID, Provider: "mpesa_stk", EventKey: eventKey, ReceivedAt: time.Now().UTC(),
 	})
 
 	if pi.Status == store.StatusSucceeded {
@@ -217,6 +285,8 @@ func (e *Engine) postSettlementLedger(ctx context.Context, pi *store.PaymentInte
 	clearing := "mpesa_clearing"
 	if pi.Rail == store.RailCard {
 		clearing = "card_clearing"
+	} else if pi.Rail == store.RailAirtelMoney {
+		clearing = "airtel_clearing"
 	}
 	lines := []store.LedgerLine{
 		{Account: clearing, Currency: pi.Currency, DebitCents: pi.AmountCents, Description: pi.OrderReference},
@@ -280,10 +350,18 @@ func (e *Engine) CreateInvoice(ctx context.Context, req CreateInvoiceRequest) (*
 	}
 	invNo := req.InvoiceNumber
 	if invNo == "" {
-		invNo = "INV-" + strings.ToUpper(randID("")[1:9])
+		rawID, err := randID("")
+		if err != nil {
+			return nil, err
+		}
+		invNo = "INV-" + strings.ToUpper(rawID[1:9])
+	}
+	invID, err := randID("inv")
+	if err != nil {
+		return nil, err
 	}
 	inv := &store.Invoice{
-		ID: randID("inv"), TenantID: req.TenantID, InvoiceNumber: invNo,
+		ID: invID, TenantID: req.TenantID, InvoiceNumber: invNo,
 		CustomerID: req.CustomerID, CustomerName: req.CustomerName,
 		CustomerKRAPIN: req.CustomerKRAPIN, SupplierKRAPIN: req.SupplierKRAPIN,
 		Currency: "KES", Lines: req.Lines, SubtotalCents: sub, VATCents: vat, TotalCents: sub + vat,
@@ -309,6 +387,8 @@ func (e *Engine) RefundPayment(ctx context.Context, tenantID, paymentID, reason 
 	clearing := "mpesa_clearing"
 	if pi.Rail == store.RailCard {
 		clearing = "card_clearing"
+	} else if pi.Rail == store.RailAirtelMoney {
+		clearing = "airtel_clearing"
 	}
 	benAcct := pi.BeneficiaryAccount
 	if benAcct == "" {
@@ -353,7 +433,10 @@ func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*sto
 			return ex, nil
 		}
 	}
-	payoutID := randID("po")
+	payoutID, err := randID("po")
+	if err != nil {
+		return nil, err
+	}
 	res, err := e.b2c.SendB2C(ctx, gateway.B2CRequest{
 		TenantID: req.TenantID, PayoutID: payoutID, MSISDN: msisdn,
 		AmountKES: (req.AmountCents + 50) / 100, Remarks: req.Remarks,
@@ -391,6 +474,16 @@ func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*sto
 	return po, nil
 }
 
+// GetLedgerTrialBalance is a convenience accessor for verifying postings.
+func (e *Engine) GetLedgerTrialBalance(ctx context.Context, tenantID string) (*ledger.TrialBalance, error) {
+	return e.ledger.GetTrialBalance(ctx, tenantID, "KES")
+}
+
+// GetAuditVerifier is a convenience accessor for verifying the audit chain.
+func (e *Engine) GetAuditVerifier(ctx context.Context, tenantID string) (*audit.ChainVerification, error) {
+	return e.audit.VerifyChain(ctx, tenantID)
+}
+
 func (e *Engine) log(ctx context.Context, tenantID, action, resType, resID string, details map[string]any) {
 	if e.audit == nil {
 		return
@@ -401,11 +494,15 @@ func (e *Engine) log(ctx context.Context, tenantID, action, resType, resID strin
 	})
 }
 
-func randID(prefix string) string {
+// randID never falls back to a predictable source: if the OS CSPRNG fails the
+// operation fails instead of issuing guessable payment or webhook identifiers.
+func randID(prefix string) (string, error) {
 	b := make([]byte, 9)
-	_, _ = rand.Read(b)
-	if prefix == "" {
-		return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("secure random ID generation failed: %w", err)
 	}
-	return prefix + "_" + hex.EncodeToString(b)
+	if prefix == "" {
+		return hex.EncodeToString(b), nil
+	}
+	return prefix + "_" + hex.EncodeToString(b), nil
 }

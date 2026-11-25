@@ -6,6 +6,7 @@ import (
 
 	"github.com/kenya-payments/kenya-payments/api"
 	"github.com/kenya-payments/kenya-payments/engine"
+	"github.com/kenya-payments/kenya-payments/gateway"
 	"github.com/kenya-payments/kenya-payments/ledger"
 	"github.com/kenya-payments/kenya-payments/money"
 	"github.com/kenya-payments/kenya-payments/payments"
@@ -28,6 +29,22 @@ type RouteSpec = routes.RouteSpec
 type TrialBalance = ledger.TrialBalance
 type MountOptions = api.MountOptions
 type VerifyReport = verify.VerificationReport
+
+// Extended M-Pesa and Airtel types are available from the same facade.
+type (
+	C2BRegisterRequest      = gateway.C2BRegisterRequest
+	C2BSimulateRequest      = gateway.C2BSimulateRequest
+	C2BCallback             = gateway.C2BCallback
+	B2BRequest              = gateway.B2BRequest
+	ReversalRequest         = gateway.ReversalRequest
+	ResultCallback          = gateway.ResultCallback
+	STKQueryResponse        = gateway.STKQueryResponse
+	AirtelConfig            = gateway.AirtelConfig
+	AirtelPayoutRequest     = gateway.AirtelPayoutRequest
+	AirtelRefundRequest     = gateway.AirtelRefundRequest
+	AirtelCallback          = gateway.AirtelCallback
+	AirtelTransactionStatus = gateway.AirtelTransactionStatus
+)
 
 const (
 	DialectPostgres = sqlstore.DialectPostgres

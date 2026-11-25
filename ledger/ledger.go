@@ -57,7 +57,9 @@ func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, mem
 		return nil, fmt.Errorf("%w: debits=%d credits=%d", ErrUnbalancedJournal, sumD, sumC)
 	}
 	b := make([]byte, 8)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return nil, fmt.Errorf("secure random journal ID generation failed: %w", err)
+	}
 	entry := &store.JournalEntry{
 		ID:            "jr_" + hex.EncodeToString(b),
 		TenantID:      tenantID,

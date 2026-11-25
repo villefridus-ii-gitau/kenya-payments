@@ -22,18 +22,50 @@ import (
 	"github.com/kenya-payments/kenya-payments/verify"
 )
 
+// defaultMaxRequestBodyBytes bounds request bodies (1 MiB). A generous limit
+// still accommodates batched reconciliation statements while preventing a
+// single request from exhausting memory.
+const defaultMaxRequestBodyBytes int64 = 1 << 20
+
+// MountOptions controls how the API is attached to a host mux.
 type MountOptions struct {
 	Prefix string
+	// Middleware is applied inside the prefix and runs before every handler.
+	// Use it for authentication, rate limiting, CORS or request logging; the
+	// core API deliberately performs no authentication of its own.
+	Middleware func(http.Handler) http.Handler
+}
+
+// ServerOptions configures a Server created with NewServerWithOptions.
+type ServerOptions struct {
+	// MaxRequestBodyBytes overrides the 1 MiB default when positive.
+	MaxRequestBodyBytes int64
+	Middleware          func(http.Handler) http.Handler
 }
 
 type Server struct {
-	Hub *payments.PaymentHub
-	mux *http.ServeMux
+	Hub     *payments.PaymentHub
+	mux     *http.ServeMux
+	handler http.Handler
+	opts    ServerOptions
 }
 
 func NewServer(hub *payments.PaymentHub) *Server {
-	s := &Server{Hub: hub, mux: http.NewServeMux()}
+	return NewServerWithOptions(hub, ServerOptions{})
+}
+
+// NewServerWithOptions builds a server with request size and middleware controls.
+func NewServerWithOptions(hub *payments.PaymentHub, opts ServerOptions) *Server {
+	if opts.MaxRequestBodyBytes <= 0 {
+		opts.MaxRequestBodyBytes = defaultMaxRequestBodyBytes
+	}
+	s := &Server{Hub: hub, mux: http.NewServeMux(), opts: opts}
 	s.registerRoutes()
+	var h http.Handler = s.mux
+	if opts.Middleware != nil {
+		h = opts.Middleware(h)
+	}
+	s.handler = h
 	return s
 }
 
@@ -41,7 +73,7 @@ func Mount(mux *http.ServeMux, hub *payments.PaymentHub, opts MountOptions) (*Se
 	if mux == nil || hub == nil {
 		return nil, fmt.Errorf("mux and hub are required")
 	}
-	srv := NewServer(hub)
+	srv := NewServerWithOptions(hub, ServerOptions{Middleware: opts.Middleware})
 	prefix := routes.NormalizePrefix(opts.Prefix)
 	if prefix == "" {
 		mux.Handle("/", srv)
@@ -52,7 +84,54 @@ func Mount(mux *http.ServeMux, hub *payments.PaymentHub, opts MountOptions) (*Se
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+	// Financial responses must never be cached; nosniff prevents MIME confusion.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	s.handler.ServeHTTP(w, r)
+}
+
+// decodeJSON decodes a bounded JSON request body. It writes the error response
+// itself and reports whether decoding succeeded.
+func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, s.opts.MaxRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		writeDecodeError(w, err)
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			writeError(w, http.StatusBadRequest, "multiple JSON values in request body")
+		} else {
+			writeDecodeError(w, err)
+		}
+		return false
+	}
+	return true
+}
+
+// readWebhookBody reads a bounded raw webhook body for signature verification.
+func (s *Server) readWebhookBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, s.opts.MaxRequestBodyBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	if int64(len(raw)) > s.opts.MaxRequestBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return nil, false
+	}
+	return raw, true
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
 }
 
 func (s *Server) registerRoutes() {
@@ -82,6 +161,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc(routes.PathVerifyRun, s.handleVerifyRun)
 
 	s.mux.HandleFunc(routes.PathUI, s.handleUI)
+	s.registerRailRoutes()
 	s.mux.HandleFunc("/", s.handleFallback)
 }
 
@@ -106,8 +186,7 @@ func (s *Server) handleSTKPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req engine.STKPushRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !s.decodeJSON(w, r, &req) {
 		return
 	}
 	pi, err := s.Hub.Engine.InitiateSTKPush(r.Context(), req)
@@ -128,8 +207,7 @@ func (s *Server) handleCardInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req engine.CardInitRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !s.decodeJSON(w, r, &req) {
 		return
 	}
 	pi, err := s.Hub.Engine.InitiateCardCheckout(r.Context(), req)
@@ -175,7 +253,9 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 			TenantID string `json:"tenant_id"`
 			Reason   string `json:"reason"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !s.decodeJSON(w, r, &body) {
+			return
+		}
 		if body.TenantID != "" {
 			tenantID = body.TenantID
 		}
@@ -201,8 +281,7 @@ func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"invoices": list})
 	case http.MethodPost:
 		var req engine.CreateInvoiceRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if !s.decodeJSON(w, r, &req) {
 			return
 		}
 		inv, err := s.Hub.Engine.CreateInvoice(r.Context(), req)
@@ -232,8 +311,7 @@ func (s *Server) handleB2CPayout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req engine.PayoutRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !s.decodeJSON(w, r, &req) {
 		return
 	}
 	po, err := s.Hub.Engine.InitiateB2CPayout(r.Context(), req)
@@ -298,8 +376,7 @@ func (s *Server) handleReconcile(w http.ResponseWriter, r *http.Request) {
 		Provider string                    `json:"provider"`
 		Lines    []reconcile.StatementLine `json:"lines"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !s.decodeJSON(w, r, &body) {
 		return
 	}
 	rep, err := s.Hub.Reconcile.Reconcile(r.Context(), body.TenantID, body.Provider, body.Lines)
@@ -315,7 +392,13 @@ func (s *Server) handleMpesaSTKWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	raw, _ := io.ReadAll(r.Body)
+	raw, ok := s.readWebhookBody(w, r)
+	if !ok {
+		return
+	}
+	if !s.authorizedMpesa(w, r, raw) {
+		return
+	}
 	pi, replayed, err := s.Hub.Engine.HandleMpesaSTKCallback(r.Context(), raw)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -329,7 +412,10 @@ func (s *Server) handleCardWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	raw, _ := io.ReadAll(r.Body)
+	raw, ok := s.readWebhookBody(w, r)
+	if !ok {
+		return
+	}
 	sig := r.Header.Get("X-Paystack-Signature")
 	if sig == "" {
 		sig = r.Header.Get("X-Webhook-Signature")
@@ -367,7 +453,9 @@ func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TenantID string `json:"tenant_id"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if !s.decodeJSON(w, r, &body) {
+		return
+	}
 	rep, err := verify.NewRunner(verify.Options{Handler: s, Hub: s.Hub, TenantID: body.TenantID}).RunAll(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -405,9 +493,8 @@ func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(payload)
+	// Compact JSON: less CPU and bandwidth, and no pretty-print allocation.
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

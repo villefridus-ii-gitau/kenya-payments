@@ -7,24 +7,40 @@ import (
 )
 
 const (
-	PathHealth            = "/health"
-	PathRoutes            = "/v1/routes"
-	PathPaymentsSTK       = "/v1/payments/stk-push"
-	PathPaymentsCard      = "/v1/payments/card"
-	PathPayments          = "/v1/payments"
-	PathInvoices          = "/v1/invoices"
-	PathPayoutsB2C        = "/v1/payouts/b2c"
-	PathPayouts           = "/v1/payouts"
-	PathLedgerJournals    = "/v1/ledger/journals"
-	PathLedgerBalance     = "/v1/ledger/balance"
-	PathLedgerTrialBal    = "/v1/ledger/trial-balance"
-	PathReconcile         = "/v1/reconcile"
-	PathWebhookMpesaSTK   = "/v1/webhooks/mpesa/stk"
-	PathWebhookCard       = "/v1/webhooks/card"
-	PathAudit             = "/v1/audit"
-	PathAuditVerify       = "/v1/audit/verify"
-	PathVerifyRun         = "/v1/verify/run"
-	PathUI                = "/ui/"
+	PathHealth           = "/health"
+	PathRoutes           = "/v1/routes"
+	PathPaymentsSTK      = "/v1/payments/stk-push"
+	PathPaymentsCard     = "/v1/payments/card"
+	PathPayments         = "/v1/payments"
+	PathInvoices         = "/v1/invoices"
+	PathPayoutsB2C       = "/v1/payouts/b2c"
+	PathPayouts          = "/v1/payouts"
+	PathLedgerJournals   = "/v1/ledger/journals"
+	PathLedgerBalance    = "/v1/ledger/balance"
+	PathLedgerTrialBal   = "/v1/ledger/trial-balance"
+	PathReconcile        = "/v1/reconcile"
+	PathWebhookMpesaSTK  = "/v1/webhooks/mpesa/stk"
+	PathWebhookMpesaC2B  = "/v1/webhooks/mpesa/c2b"
+	PathWebhookMpesaB2C  = "/v1/webhooks/mpesa/b2c"
+	PathWebhookMpesaRev  = "/v1/webhooks/mpesa/reversal"
+	PathWebhookCard      = "/v1/webhooks/card"
+	PathWebhookAirtel    = "/v1/webhooks/airtel"
+	PathMpesaSTKQuery    = "/v1/mpesa/stk/query"
+	PathMpesaC2BRegister = "/v1/mpesa/c2b/register"
+	PathMpesaC2BSimulate = "/v1/mpesa/c2b/simulate"
+	PathMpesaB2B         = "/v1/mpesa/b2b"
+	PathMpesaReversal    = "/v1/mpesa/reversal"
+	PathMpesaStatus      = "/v1/mpesa/transaction-status"
+	PathMpesaBalance     = "/v1/mpesa/account-balance"
+	PathAirtelSTK        = "/v1/airtel/stk-push"
+	PathAirtelPayout     = "/v1/airtel/payout"
+	PathAirtelRefund     = "/v1/airtel/refund"
+	PathAirtelStatus     = "/v1/airtel/transaction-status"
+	PathAirtelBalance    = "/v1/airtel/balance"
+	PathAudit            = "/v1/audit"
+	PathAuditVerify      = "/v1/audit/verify"
+	PathVerifyRun        = "/v1/verify/run"
+	PathUI               = "/ui/"
 )
 
 type RouteSpec struct {
@@ -49,7 +65,23 @@ var registry = []RouteSpec{
 	{ID: "ledger.balance", Category: "ledger", Method: "GET", Path: PathLedgerBalance, Description: "Query ledger account balance"},
 	{ID: "ledger.trial_balance", Category: "ledger", Method: "GET", Path: PathLedgerTrialBal, Description: "Verify SUM(debits) == SUM(credits) trial balance"},
 	{ID: "reconcile.run", Category: "reconcile", Method: "POST", Path: PathReconcile, Description: "Reconcile M-Pesa / Bank statement lines against vault"},
+	{ID: "mpesa.stk_query", Category: "mpesa", Method: "POST", Path: PathMpesaSTKQuery, Description: "Query M-Pesa STK Push state"},
+	{ID: "mpesa.c2b_register", Category: "mpesa", Method: "POST", Path: PathMpesaC2BRegister, Description: "Register Daraja C2B confirmation/validation URLs"},
+	{ID: "mpesa.c2b_simulate", Category: "mpesa", Method: "POST", Path: PathMpesaC2BSimulate, Description: "Simulate an inbound C2B transaction (sandbox)"},
+	{ID: "mpesa.b2b", Category: "mpesa", Method: "POST", Path: PathMpesaB2B, Description: "Send a Daraja B2B transfer"},
+	{ID: "mpesa.reversal", Category: "mpesa", Method: "POST", Path: PathMpesaReversal, Description: "Reverse an M-Pesa transaction"},
+	{ID: "mpesa.status", Category: "mpesa", Method: "POST", Path: PathMpesaStatus, Description: "Query M-Pesa transaction status"},
+	{ID: "mpesa.balance", Category: "mpesa", Method: "POST", Path: PathMpesaBalance, Description: "Query M-Pesa account balance"},
+	{ID: "airtel.stk", Category: "airtel", Method: "POST", Path: PathAirtelSTK, Description: "Initiate Airtel Money collection (STK/USSD prompt)"},
+	{ID: "airtel.payout", Category: "airtel", Method: "POST", Path: PathAirtelPayout, Description: "Disburse an Airtel Money B2C payout"},
+	{ID: "airtel.refund", Category: "airtel", Method: "POST", Path: PathAirtelRefund, Description: "Refund/reverse an Airtel Money collection"},
+	{ID: "airtel.status", Category: "airtel", Method: "POST", Path: PathAirtelStatus, Description: "Query Airtel Money transaction status"},
+	{ID: "airtel.balance", Category: "airtel", Method: "POST", Path: PathAirtelBalance, Description: "Query Airtel Money wallet balance"},
 	{ID: "webhooks.mpesa_stk", Category: "webhooks", Method: "POST", Path: PathWebhookMpesaSTK, Description: "Ingest Daraja Body.stkCallback with replay deduplication"},
+	{ID: "webhooks.mpesa_c2b", Category: "webhooks", Method: "POST", Path: PathWebhookMpesaC2B, Description: "Ingest Daraja C2B validation/confirmation callback"},
+	{ID: "webhooks.mpesa_b2c", Category: "webhooks", Method: "POST", Path: PathWebhookMpesaB2C, Description: "Ingest Daraja B2C/B2B result callback"},
+	{ID: "webhooks.mpesa_reversal", Category: "webhooks", Method: "POST", Path: PathWebhookMpesaRev, Description: "Ingest Daraja reversal result callback"},
+	{ID: "webhooks.airtel", Category: "webhooks", Method: "POST", Path: PathWebhookAirtel, Description: "Ingest HMAC-signed Airtel Money callback"},
 	{ID: "webhooks.card", Category: "webhooks", Method: "POST", Path: PathWebhookCard, Description: "Ingest HMAC-signed card gateway webhook"},
 	{ID: "audit.list", Category: "audit", Method: "GET", Path: PathAudit, Description: "List PII-redacted financial audit trail"},
 	{ID: "audit.verify", Category: "audit", Method: "GET", Path: PathAuditVerify, Description: "Verify SHA-256 financial audit chain"},
@@ -73,7 +105,7 @@ func ResolvePredefined(cat string) ([]RouteSpec, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("unknown route category %q (available: all, system, payments, invoices, payouts, ledger, reconcile, webhooks, audit)", cat)
+		return nil, fmt.Errorf("unknown route category %q (available: all, system, payments, invoices, payouts, ledger, reconcile, mpesa, airtel, webhooks, audit)", cat)
 	}
 	return out, nil
 }

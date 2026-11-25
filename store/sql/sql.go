@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
+	"sync"
 
 	"github.com/kenya-payments/kenya-payments/store"
 )
@@ -33,6 +35,17 @@ type Store struct {
 	db     *stdsql.DB
 	opts   Options
 	ownsDB bool
+
+	// Process-local secondary indexes. They avoid loading and unmarshalling
+	// every payment for point lookups; a scan fallback keeps them correct when
+	// rows were written by another process or by an older version.
+	checkoutIndex sync.Map // checkoutRequestID -> "tenant::id"
+	orderIndex    sync.Map // tenant+"\x00"+orderRef -> "tenant::id"
+}
+
+// indexKey builds a collision-free composite key for the secondary indexes.
+func indexKey(parts ...string) string {
+	return strings.Join(parts, "\x00")
 }
 
 var safeIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -87,6 +100,9 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 	default:
 		return nil, fmt.Errorf("unsupported dialect %q", dialect)
 	}
+	if !driverRegistered(drv) {
+		return nil, fmt.Errorf("SQL driver %q for dialect %q is not registered: import github.com/kenya-payments/kenya-payments/store/sql/drivers (postgres, mysql, sqlite) or your own database/sql driver before calling sql.Open", drv, dialect)
+	}
 	db, err := stdsql.Open(drv, dsn)
 	if err != nil {
 		return nil, err
@@ -99,6 +115,16 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 		return nil, err
 	}
 	return &Store{db: db, opts: clean, ownsDB: true}, nil
+}
+
+// driverRegistered reports whether a database/sql driver has been imported.
+func driverRegistered(name string) bool {
+	for _, d := range stdsql.Drivers() {
+		if d == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) Close() error {
@@ -193,17 +219,34 @@ func (s *Store) upsert(ctx context.Context, base, id, tenantID, refKey string, o
 		return err
 	}
 	tbl := s.table(base)
-	upd := fmt.Sprintf(`UPDATE %s SET tenant_id=%s, ref_key=%s, payload=%s WHERE id=%s`, tbl, s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-	res, err := s.db.ExecContext(ctx, upd, tenantID, refKey, string(raw), id)
-	if err != nil {
+	values := fmt.Sprintf(`(%s, %s, %s, %s)`, s.ph(1), s.ph(2), s.ph(3), s.ph(4))
+	args := []any{id, tenantID, refKey, string(raw)}
+	switch s.opts.Dialect {
+	case DialectPostgres, DialectSQLite:
+		// Single atomic statement: avoids the UPDATE-then-INSERT race when two
+		// workers save the same payment (e.g. a webhook retry) concurrently.
+		stmt := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, ref_key, payload) VALUES %s ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, ref_key=EXCLUDED.ref_key, payload=EXCLUDED.payload`, tbl, values)
+		_, err := s.db.ExecContext(ctx, stmt, args...)
+		return err
+	case DialectMySQL:
+		stmt := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, ref_key, payload) VALUES %s ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id), ref_key=VALUES(ref_key), payload=VALUES(payload)`, tbl, values)
+		_, err := s.db.ExecContext(ctx, stmt, args...)
+		return err
+	default:
+		// SQL Server / Oracle dialects use MERGE; keep the portable fallback and
+		// document it so callers can supply a driver-specific store if needed.
+		upd := fmt.Sprintf(`UPDATE %s SET tenant_id=%s, ref_key=%s, payload=%s WHERE id=%s`, tbl, s.ph(1), s.ph(2), s.ph(3), s.ph(4))
+		res, err := s.db.ExecContext(ctx, upd, tenantID, refKey, string(raw), id)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err == nil && n > 0 {
+			return nil
+		}
+		ins := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, ref_key, payload) VALUES %s`, tbl, values)
+		_, err = s.db.ExecContext(ctx, ins, id, tenantID, refKey, string(raw))
 		return err
 	}
-	if n, err := res.RowsAffected(); err == nil && n > 0 {
-		return nil
-	}
-	ins := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, ref_key, payload) VALUES (%s, %s, %s, %s)`, tbl, s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-	_, err = s.db.ExecContext(ctx, ins, id, tenantID, refKey, string(raw))
-	return err
 }
 
 func (s *Store) loadPayloads(ctx context.Context, base, tenantID string) ([][]byte, error) {
@@ -231,7 +274,34 @@ func (s *Store) loadPayloads(ctx context.Context, base, tenantID string) ([][]by
 }
 
 func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
-	return s.upsert(ctx, "payments", p.TenantID+"::"+p.ID, p.TenantID, p.IdempotencyKey, p)
+	key := p.TenantID + "::" + p.ID
+	if err := s.upsert(ctx, "payments", key, p.TenantID, p.IdempotencyKey, p); err != nil {
+		return err
+	}
+	if p.CheckoutRequestID != "" {
+		s.checkoutIndex.Store(p.CheckoutRequestID, key)
+	}
+	if p.OrderReference != "" {
+		s.orderIndex.Store(indexKey(p.TenantID, p.OrderReference), key)
+	}
+	return nil
+}
+
+// getPaymentByRowKey is the O(1) point lookup used by the secondary indexes.
+func (s *Store) getPaymentByRowKey(ctx context.Context, key string) (*store.PaymentIntent, error) {
+	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payments"), s.ph(1)), key)
+	var raw string
+	if err := row.Scan(&raw); err != nil {
+		if err == stdsql.ErrNoRows {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	var p store.PaymentIntent
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return nil, err
+	}
+	return &p, nil
 }
 
 func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.PaymentIntent, error) {
@@ -269,12 +339,19 @@ func (s *Store) GetPaymentByCheckoutRequestID(ctx context.Context, cid string) (
 	if cid == "" {
 		return nil, store.ErrNotFound
 	}
+	if key, ok := s.checkoutIndex.Load(cid); ok {
+		if p, err := s.getPaymentByRowKey(ctx, key.(string)); err == nil && p.CheckoutRequestID == cid {
+			return p, nil
+		}
+	}
+	// Fallback: data written before this index existed, or by another process.
 	list, err := s.ListPayments(ctx, store.Filter{})
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range list {
 		if p.CheckoutRequestID == cid {
+			s.checkoutIndex.Store(cid, p.TenantID+"::"+p.ID)
 			return p, nil
 		}
 	}
@@ -282,12 +359,22 @@ func (s *Store) GetPaymentByCheckoutRequestID(ctx context.Context, cid string) (
 }
 
 func (s *Store) GetPaymentByOrderRef(ctx context.Context, tenantID, orderRef string) (*store.PaymentIntent, error) {
+	if orderRef == "" {
+		return nil, store.ErrNotFound
+	}
+	idxKey := indexKey(tenantID, orderRef)
+	if key, ok := s.orderIndex.Load(idxKey); ok {
+		if p, err := s.getPaymentByRowKey(ctx, key.(string)); err == nil && p.TenantID == tenantID && p.OrderReference == orderRef {
+			return p, nil
+		}
+	}
 	list, err := s.ListPayments(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range list {
 		if p.OrderReference == orderRef {
+			s.orderIndex.Store(idxKey, p.TenantID+"::"+p.ID)
 			return p, nil
 		}
 	}
