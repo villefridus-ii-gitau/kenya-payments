@@ -36,6 +36,9 @@ func NewCardGateway(cfg CardConfig) *CardGateway {
 func (c *CardGateway) Name() string { return "card_gateway" }
 
 func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest) (*CardCheckoutResponse, error) {
+	if req.AmountCents <= 0 || req.AmountCents > 25000000 {
+		return nil, fmt.Errorf("invalid card amount %d cents (allowed 1 to 25000000)", req.AmountCents)
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"email":        req.Email,
 		"amount":       req.AmountCents,
@@ -67,13 +70,15 @@ func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest)
 		AuthorizationURL string `json:"authorization_url"`
 		CheckoutURL      string `json:"checkout_url"`
 	}
-	_ = json.Unmarshal(raw, &out)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("invalid card gateway response: %w", err)
+	}
 	u := out.AuthorizationURL
 	if u == "" {
 		u = out.CheckoutURL
 	}
 	if u == "" {
-		u = "https://checkout.example.ke/" + req.Reference
+		return nil, fmt.Errorf("card gateway response missing authorization_url/checkout_url")
 	}
 	return &CardCheckoutResponse{Provider: "card_gateway", Reference: req.Reference, CheckoutURL: u}, nil
 }
@@ -87,10 +92,14 @@ func VerifyCardWebhookSignature(secret string, body []byte, sigHeader string) bo
 	}
 	clean := strings.TrimSpace(sigHeader)
 	algorithm := ""
-	if strings.HasPrefix(clean, "sha512=") {
-		algorithm, clean = "sha512", strings.TrimSpace(strings.TrimPrefix(clean, "sha512="))
-	} else if strings.HasPrefix(clean, "sha256=") {
-		algorithm, clean = "sha256", strings.TrimSpace(strings.TrimPrefix(clean, "sha256="))
+	if i := strings.IndexByte(clean, '='); i > 0 {
+		prefix, value := strings.ToLower(strings.TrimSpace(clean[:i])), strings.TrimSpace(clean[i+1:])
+		switch prefix {
+		case "sha512":
+			algorithm, clean = "sha512", value
+		case "sha256":
+			algorithm, clean = "sha256", value
+		}
 	}
 	got, err := hex.DecodeString(clean)
 	if err != nil {

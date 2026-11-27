@@ -25,14 +25,14 @@ func Example() {
 	}
 	payment, err := client.STKPush(ctx, kp.STKPushRequest{
 		TenantID: "demo", OrderReference: "ORD-1", Phone: phone,
-		AmountCents: kp.FromMajor(1500.50),
+		AmountCents: kp.FromMajor(1500),
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	fmt.Println(kp.Format(payment.AmountCents, payment.Currency), payment.Status)
-	// Output: KES 1500.50 pending
+	// Output: KES 1500.00 pending
 }
 
 // ExampleCalculateVAT demonstrates the stateless helpers.

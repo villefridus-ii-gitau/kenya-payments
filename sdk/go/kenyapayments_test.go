@@ -7,13 +7,25 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/kenya-payments/kenya-payments/gateway"
 	sdk "github.com/kenya-payments/kenya-payments/sdk/go"
+	"github.com/kenya-payments/kenya-payments/store/nosql"
 	"github.com/kenya-payments/kenya-payments/verify"
 )
 
+func TestTypedNilSDKConfigsFallBackSafely(t *testing.T) {
+	hub, err := sdk.NewHub(sdk.Config{
+		Store: (*nosql.Store)(nil), STKProvider: (*gateway.MockGateway)(nil), AutoMigrate: true,
+	})
+	if err != nil || hub == nil {
+		t.Fatalf("typed-nil SDK config rejected: %v", err)
+	}
+	defer hub.Close()
+}
+
 func TestKenyaPaymentsGoSDK(t *testing.T) {
 	ctx := context.Background()
-	hub, err := sdk.NewHub(sdk.Config{AutoMigrate: true})
+	hub, err := sdk.NewHub(sdk.Config{AllowUnauthenticatedMutations: true, AutoMigrate: true, AllowUnauthenticatedWebhooks: true})
 	if err != nil {
 		t.Fatal(err)
 	}

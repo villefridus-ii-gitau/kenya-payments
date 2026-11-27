@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -23,12 +24,14 @@ type AccountBalance struct {
 	DebitsCents  int64  `json:"debits_cents"`
 	CreditsCents int64  `json:"credits_cents"`
 	NetCents     int64  `json:"net_cents"`
+	Exists       bool   `json:"exists"`
 }
 
 type TrialBalance struct {
 	TenantID     string           `json:"tenant_id"`
 	Currency     string           `json:"currency"`
 	Balanced     bool             `json:"balanced"`
+	HasPostings  bool             `json:"has_postings"`
 	TotalDebits  int64            `json:"total_debits"`
 	TotalCredits int64            `json:"total_credits"`
 	Accounts     []AccountBalance `json:"accounts"`
@@ -42,13 +45,19 @@ func NewService(st store.Store) *Service { return &Service{store: st} }
 
 // PostJournal validates SUM(debits) == SUM(credits) and saves an immutable JournalEntry.
 func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, memo string, lines []store.LedgerLine) (*store.JournalEntry, error) {
-	if tenantID == "" || len(lines) < 2 {
+	if s == nil || s.store == nil {
+		return nil, fmt.Errorf("ledger service is not configured")
+	}
+	if strings.TrimSpace(tenantID) == "" || len(lines) < 2 {
 		return nil, fmt.Errorf("%w: tenant_id and at least 2 lines required", ErrUnbalancedJournal)
 	}
 	var sumD, sumC int64
 	for _, l := range lines {
 		if l.Account == "" || l.DebitCents < 0 || l.CreditCents < 0 || (l.DebitCents == 0 && l.CreditCents == 0) {
 			return nil, fmt.Errorf("%w: invalid line %+v", ErrUnbalancedJournal, l)
+		}
+		if l.DebitCents > math.MaxInt64-sumD || l.CreditCents > math.MaxInt64-sumC {
+			return nil, fmt.Errorf("%w: journal totals overflow int64 cents", ErrUnbalancedJournal)
 		}
 		sumD += l.DebitCents
 		sumC += l.CreditCents
@@ -84,19 +93,22 @@ func (s *Service) GetAccountBalance(ctx context.Context, tenantID, account, curr
 		return nil, err
 	}
 	for _, a := range tb.Accounts {
-		if a.Account == account {
+		if strings.EqualFold(a.Account, account) {
 			cp := a
+			cp.Exists = true
 			return &cp, nil
 		}
 	}
-	if currency == "" {
-		currency = "KES"
-	}
-	return &AccountBalance{Account: account, Currency: currency}, nil
+	// A fabricated zero balance is indistinguishable from a real account with
+	// no activity; callers must know the account has never been posted.
+	return nil, store.ErrNotFound
 }
 
 // GetTrialBalance sums all ledger postings and confirms TotalDebits == TotalCredits.
 func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string) (*TrialBalance, error) {
+	if s == nil || s.store == nil {
+		return nil, fmt.Errorf("ledger service is not configured")
+	}
 	if currency == "" {
 		currency = "KES"
 	}
@@ -120,6 +132,10 @@ func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string
 				ab = &AccountBalance{Account: l.Account, Currency: strings.ToUpper(currency)}
 				agg[l.Account] = ab
 			}
+			if l.DebitCents > math.MaxInt64-ab.DebitsCents || l.CreditCents > math.MaxInt64-ab.CreditsCents ||
+				l.DebitCents > math.MaxInt64-totD || l.CreditCents > math.MaxInt64-totC {
+				return nil, fmt.Errorf("trial balance totals overflow int64 cents for account %s", l.Account)
+			}
 			ab.DebitsCents += l.DebitCents
 			ab.CreditsCents += l.CreditCents
 			ab.NetCents = ab.DebitsCents - ab.CreditsCents
@@ -132,8 +148,12 @@ func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string
 		accounts = append(accounts, *a)
 	}
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].Account < accounts[j].Account })
+	for i := range accounts {
+		accounts[i].Exists = true
+	}
 	return &TrialBalance{
 		TenantID: tenantID, Currency: strings.ToUpper(currency),
-		Balanced: totD == totC, TotalDebits: totD, TotalCredits: totC, Accounts: accounts,
+		Balanced: totD == totC, HasPostings: len(accounts) > 0,
+		TotalDebits: totD, TotalCredits: totC, Accounts: accounts,
 	}, nil
 }

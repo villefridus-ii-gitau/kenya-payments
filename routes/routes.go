@@ -4,6 +4,8 @@ package routes
 import (
 	"fmt"
 	"strings"
+
+	"github.com/kenya-payments/kenya-payments/normalize"
 )
 
 const (
@@ -94,8 +96,18 @@ func AllRoutes() []RouteSpec {
 }
 
 func ResolvePredefined(cat string) ([]RouteSpec, error) {
-	c := strings.ToLower(strings.TrimSpace(cat))
-	if c == "" || c == "all" {
+	if strings.TrimSpace(cat) == "" {
+		return AllRoutes(), nil
+	}
+	c := normalize.Category(cat)
+	if c == "" {
+		msg := fmt.Sprintf("unknown route category %q (available: all, system, payments, invoices, payouts, ledger, reconcile, mpesa, airtel, webhooks, audit)", cat)
+		if suggestion := normalize.Closest(cat, []string{"all", "system", "payments", "invoices", "payouts", "ledger", "reconcile", "mpesa", "airtel", "webhooks", "audit"}); suggestion != "" {
+			msg += fmt.Sprintf("; did you mean %q?", suggestion)
+		}
+		return nil, fmt.Errorf("%s", msg)
+	}
+	if c == "all" {
 		return AllRoutes(), nil
 	}
 	var out []RouteSpec
@@ -105,7 +117,11 @@ func ResolvePredefined(cat string) ([]RouteSpec, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("unknown route category %q (available: all, system, payments, invoices, payouts, ledger, reconcile, mpesa, airtel, webhooks, audit)", cat)
+		msg := fmt.Sprintf("unknown route category %q (available: all, system, payments, invoices, payouts, ledger, reconcile, mpesa, airtel, webhooks, audit)", cat)
+		if suggestion := normalize.Closest(cat, []string{"all", "system", "payments", "invoices", "payouts", "ledger", "reconcile", "mpesa", "airtel", "webhooks", "audit"}); suggestion != "" {
+			msg += fmt.Sprintf("; did you mean %q?", suggestion)
+		}
+		return nil, fmt.Errorf("%s", msg)
 	}
 	return out, nil
 }
@@ -118,24 +134,54 @@ func NormalizePrefix(prefix string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
 	return strings.TrimRight(p, "/")
+}
+
+// ValidatePrefix rejects mount prefixes that would panic ServeMux registration
+// or create a wildcard subtree that StripPrefix could never match.
+func ValidatePrefix(prefix string) error {
+	p := strings.TrimSpace(prefix)
+	if p == "" || p == "/" {
+		return nil
+	}
+	if strings.ContainsAny(p, "{}?#") || strings.Contains(p, "://") || strings.Contains(p, "..") {
+		return fmt.Errorf("invalid mount prefix %q", prefix)
+	}
+	return nil
 }
 
 func SuggestClosestPath(target string, candidates []string) string {
 	bestDist := 999
 	best := ""
-	t := strings.ToLower(target)
+	t := strings.ToLower(strings.TrimSpace(target))
 	for _, c := range candidates {
-		d := levenshtein(t, strings.ToLower(c))
+		cl := strings.ToLower(c)
+		if firstSegment(t) != firstSegment(cl) {
+			continue // never suggest a path from an unrelated namespace
+		}
+		d := levenshtein(t, cl)
 		if d < bestDist {
 			bestDist = d
 			best = c
 		}
 	}
-	if bestDist <= 6 {
+	// A loose threshold suggested /health for random URLs, which is worse than
+	// no suggestion at all for a financial API.
+	if bestDist <= 3 {
 		return best
 	}
 	return ""
+}
+
+func firstSegment(path string) string {
+	p := strings.TrimPrefix(strings.TrimSpace(path), "/")
+	if i := strings.IndexByte(p, '/'); i >= 0 {
+		return p[:i]
+	}
+	return p
 }
 
 func levenshtein(a, b string) int {

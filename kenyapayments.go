@@ -9,7 +9,7 @@
 //	phone, err := kp.NormalizePhone("0712345678")
 //	payment, err := client.STKPush(ctx, kp.STKPushRequest{
 //		TenantID: "demo", OrderReference: "ORD-1",
-//		Phone: phone, AmountCents: kp.FromMajor(1500.50),
+//		Phone: phone, AmountCents: kp.FromMajor(1500), // M-Pesa sends whole shillings
 //	})
 //
 // Pure helpers (money math, phone normalization, VAT, webhook signatures and
@@ -20,6 +20,8 @@ package kenyapayments
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/kenya-payments/kenya-payments/api"
@@ -107,13 +109,20 @@ type (
 	ChainVerification  = audit.ChainVerification
 	RouteSpec          = routes.RouteSpec
 	MountOptions       = api.MountOptions
+	ServerOptions      = api.ServerOptions
 	Server             = api.Server
 	VerifyOptions      = verify.Options
+	Verifier           = verify.Runner
 	VerificationReport = verify.VerificationReport
+	VerifyReport       = verify.VerificationReport
 	CheckResult        = verify.CheckResult
 
 	// Dialect selects the SQL driver for Config.Dialect / Config.AuditDBDialect.
 	Dialect = sqlstore.Dialect
+
+	// ResultCallback is an alias for DarajaResultCallback for callers used to
+	// the name used by the compatibility SDK.
+	ResultCallback = gateway.ResultCallback
 )
 
 // ---------------------------------------------------------------------------
@@ -125,6 +134,11 @@ var (
 	ErrInvalidKenyanPhone = money.ErrInvalidKenyanPhone
 	ErrUnbalancedJournal  = ledger.ErrUnbalancedJournal
 	ErrNotFound           = store.ErrNotFound
+	ErrNonWholeShilling   = money.ErrNonWholeShilling
+	ErrAmountMismatch     = money.ErrAmountMismatch
+	// ErrNilClient is returned by Client methods called on a nil client or an
+	// uninitialized client instead of panicking.
+	ErrNilClient = errors.New("client is not initialized")
 )
 
 const (
@@ -216,6 +230,9 @@ func ParseResultCallback(raw []byte) (*DarajaResultCallback, error) {
 // ParseB2CResult decodes a Daraja B2C result callback.
 func ParseB2CResult(raw []byte) (*DarajaResultCallback, error) { return gateway.ParseB2CResult(raw) }
 
+// ParseB2BResult decodes a Daraja B2B result callback.
+func ParseB2BResult(raw []byte) (*DarajaResultCallback, error) { return gateway.ParseB2BResult(raw) }
+
 // ParseReversalResult decodes a Daraja reversal result callback.
 func ParseReversalResult(raw []byte) (*DarajaResultCallback, error) {
 	return gateway.ParseReversalResult(raw)
@@ -237,6 +254,9 @@ func Redact(s string) string { return redaction.RedactString(s) }
 // RedactMap recursively redacts sensitive values in a map for safe audit logging.
 func RedactMap(m map[string]any) map[string]any { return redaction.RedactMap(m) }
 
+// RedactValue recursively redacts any value for safe audit logging.
+func RedactValue(v any) any { return redaction.RedactValue(v) }
+
 // Routes returns a copy of every predefined HTTP route.
 func Routes() []RouteSpec { return routes.AllRoutes() }
 
@@ -247,6 +267,27 @@ func ResolveRoutes(category string) ([]RouteSpec, error) {
 
 // NormalizePrefix normalizes an HTTP mount prefix ("" or "/" means root).
 func NormalizePrefix(prefix string) string { return routes.NormalizePrefix(prefix) }
+
+// NormalizeProvider canonicalizes provider labels such as "M-Pesa", "m-pesa",
+// "mpsea" or "mpesa_daraja" to "mpesa" (also airtel/card/bank). Unrecognized
+// names return an error so a typo cannot silently produce a wrong report.
+func NormalizeProvider(raw string) (string, error) { return store.NormalizeProvider(raw) }
+
+// NormalizeProviderLabel returns the canonical internal provider string for a
+// provider family (for example "mpesa_daraja").
+func NormalizeProviderLabel(raw string) (string, error) { return store.NormalizeProviderLabel(raw) }
+
+// SameProvider reports whether two provider labels name the same provider,
+// ignoring case, separators, gateway suffixes and small typos.
+func SameProvider(a, b string) bool { return store.SameProvider(a, b) }
+
+// NormalizeRail canonicalizes a rail spelling to a PaymentRail. "" defaults to
+// RailMpesaSTK; unknown values return an error rather than silently selecting
+// the M-Pesa rail.
+func NormalizeRail(raw string) (PaymentRail, error) { return store.NormalizeRail(raw) }
+
+// NormalizeStatus canonicalizes a payment status spelling. "" means any status.
+func NormalizeStatus(raw string) (PaymentStatus, error) { return store.NormalizeStatus(raw) }
 
 // SuggestClosestPath returns the nearest known path for smart 404 suggestions.
 func SuggestClosestPath(target string, candidates []string) string {
@@ -278,6 +319,20 @@ type Client struct {
 	Hub *Hub
 }
 
+// hub returns the wired hub or a descriptive error. This keeps every facade
+// method safe when a caller constructs &Client{} or calls a method on a nil
+// *Client rather than using NewClient/NewMemoryClient.
+func (c *Client) hub() (*Hub, error) {
+	if c == nil || c.Hub == nil {
+		return nil, ErrNilClient
+	}
+	h := c.Hub
+	if h.Store == nil || h.Engine == nil || h.Ledger == nil || h.Audit == nil || h.Reconcile == nil {
+		return nil, fmt.Errorf("%w: hub is missing one or more services", ErrNilClient)
+	}
+	return h, nil
+}
+
 // NewClient builds a Client from a Config.
 func NewClient(cfg Config) (*Client, error) {
 	hub, err := New(cfg)
@@ -290,153 +345,293 @@ func NewClient(cfg Config) (*Client, error) {
 // NewMemoryClient builds a ready-to-use, zero-config in-memory Client. It is
 // ideal for tests, examples and embedding where persistence is not required.
 func NewMemoryClient() (*Client, error) {
-	return NewClient(Config{AutoMigrate: true})
+	// The zero-config client is for tests/examples; real Config-built hubs
+	// fail closed when no M-Pesa webhook secret is configured.
+	return NewClient(Config{
+		AutoMigrate:                   true,
+		AllowUnauthenticatedWebhooks:  true,
+		AllowUnauthenticatedMutations: true,
+	})
 }
 
 // Close releases the underlying store.
-func (c *Client) Close() error { return c.Hub.Close() }
+func (c *Client) Close() error {
+	if c == nil || c.Hub == nil {
+		return ErrNilClient
+	}
+	return c.Hub.Close()
+}
 
 // STKPush initiates an M-Pesa Daraja STK Push payment.
 func (c *Client) STKPush(ctx context.Context, req STKPushRequest) (*PaymentIntent, error) {
-	return c.Hub.Engine.InitiateSTKPush(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.InitiateSTKPush(ctx, req)
 }
 
 // CardCheckout initiates a card/PesaLink checkout session.
 func (c *Client) CardCheckout(ctx context.Context, req CardInitRequest) (*PaymentIntent, error) {
-	return c.Hub.Engine.InitiateCardCheckout(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.InitiateCardCheckout(ctx, req)
 }
 
 // CreateInvoice creates a KRA-ready invoice with 16% VAT or a medical exemption.
 func (c *Client) CreateInvoice(ctx context.Context, req CreateInvoiceRequest) (*Invoice, error) {
-	return c.Hub.Engine.CreateInvoice(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.CreateInvoice(ctx, req)
 }
 
 // Payout disburses an M-Pesa B2C payout and posts its balanced ledger journal.
 func (c *Client) Payout(ctx context.Context, req PayoutRequest) (*Payout, error) {
-	return c.Hub.Engine.InitiateB2CPayout(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.InitiateB2CPayout(ctx, req)
 }
 
 // Refund marks a succeeded payment refunded and posts the reversal journal.
 func (c *Client) Refund(ctx context.Context, tenantID, paymentID, reason string) (*PaymentIntent, error) {
-	return c.Hub.Engine.RefundPayment(ctx, tenantID, paymentID, reason)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.RefundPayment(ctx, tenantID, paymentID, reason)
 }
 
 // HandleCallback settles (or fails) a payment from a raw Daraja STK callback.
 // The bool reports whether the delivery was a replay.
 func (c *Client) HandleCallback(ctx context.Context, raw []byte) (*PaymentIntent, bool, error) {
-	return c.Hub.Engine.HandleMpesaSTKCallback(ctx, raw)
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.Engine.HandleMpesaSTKCallback(ctx, raw)
 }
 
 // Reconcile compares a settlement statement against succeeded vault payments.
 func (c *Client) Reconcile(ctx context.Context, tenantID, provider string, lines []StatementLine) (*ReconciliationReport, error) {
-	return c.Hub.Reconcile.Reconcile(ctx, tenantID, provider, lines)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Reconcile.Reconcile(ctx, tenantID, provider, lines)
 }
 
 // TrialBalance verifies that total debits equal total credits for a tenant.
 func (c *Client) TrialBalance(ctx context.Context, tenantID, currency string) (*TrialBalance, error) {
-	return c.Hub.Ledger.GetTrialBalance(ctx, tenantID, currency)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Ledger.GetTrialBalance(ctx, tenantID, currency)
 }
 
 // Balance returns the cumulative balance of one ledger account.
 func (c *Client) Balance(ctx context.Context, tenantID, account, currency string) (*AccountBalance, error) {
-	return c.Hub.Ledger.GetAccountBalance(ctx, tenantID, account, currency)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Ledger.GetAccountBalance(ctx, tenantID, account, currency)
 }
 
 // VerifyAuditChain checks the SHA-256 hash chain of the immutable audit trail.
 func (c *Client) VerifyAuditChain(ctx context.Context, tenantID string) (*ChainVerification, error) {
-	return c.Hub.Audit.VerifyChain(ctx, tenantID)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Audit.VerifyChain(ctx, tenantID)
 }
 
 // ListPayments returns payments matching f.
 func (c *Client) ListPayments(ctx context.Context, f Filter) ([]*PaymentIntent, error) {
-	return c.Hub.Store.ListPayments(ctx, f)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	if f.Status, err = NormalizeStatus(string(f.Status)); err != nil {
+		return nil, err
+	}
+	railRaw := string(f.Rail)
+	if railRaw != "" {
+		if f.Rail, err = NormalizeRail(railRaw); err != nil {
+			return nil, err
+		}
+	}
+	return h.Store.ListPayments(ctx, f)
 }
 
 // GetPayment looks up one payment by tenant and ID.
 func (c *Client) GetPayment(ctx context.Context, tenantID, id string) (*PaymentIntent, error) {
-	return c.Hub.Store.GetPayment(ctx, tenantID, id)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Store.GetPayment(ctx, tenantID, id)
 }
 
 // Handler returns an http.Handler exposing this client over the predefined API.
-func (c *Client) Handler() http.Handler { return Handler(c.Hub) }
+func (c *Client) Handler() http.Handler {
+	h, err := c.hub()
+	if err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		})
+	}
+	return Handler(h)
+}
 
 // QuerySTKPush checks the state of an M-Pesa STK prompt.
 func (c *Client) QuerySTKPush(ctx context.Context, tenantID, checkoutID string) (*STKQueryResponse, error) {
-	return c.Hub.Engine.QuerySTKPush(ctx, tenantID, checkoutID)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.QuerySTKPush(ctx, tenantID, checkoutID)
 }
 
 // RegisterC2BURLs registers Daraja C2B confirmation/validation URLs.
 func (c *Client) RegisterC2BURLs(ctx context.Context, req C2BRegisterRequest) (*C2BRegisterResponse, error) {
-	return c.Hub.Engine.RegisterC2BURLs(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.RegisterC2BURLs(ctx, req)
 }
 
 // SimulateC2B injects a sandbox C2B transaction.
 func (c *Client) SimulateC2B(ctx context.Context, req C2BSimulateRequest) (*C2BSimulateResponse, error) {
-	return c.Hub.Engine.SimulateC2B(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.SimulateC2B(ctx, req)
 }
 
 // InitiateB2B sends a Daraja B2B transfer.
 func (c *Client) InitiateB2B(ctx context.Context, req B2BRequest) (*B2BResponse, error) {
-	return c.Hub.Engine.InitiateB2B(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.InitiateB2B(ctx, req)
 }
 
 // ReversePayment reverses a settled M-Pesa payment.
 func (c *Client) ReversePayment(ctx context.Context, req ReversalRequest) (*PaymentIntent, error) {
-	return c.Hub.Engine.ReversePayment(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.ReversePayment(ctx, req)
 }
 
 // TransactionStatus queries an M-Pesa transaction.
 func (c *Client) TransactionStatus(ctx context.Context, req TransactionStatusRequest) (*TransactionStatusResponse, error) {
-	return c.Hub.Engine.TransactionStatus(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.TransactionStatus(ctx, req)
 }
 
 // AccountBalance queries an M-Pesa working account balance.
 func (c *Client) AccountBalance(ctx context.Context, req AccountBalanceRequest) (*AccountBalanceResponse, error) {
-	return c.Hub.Engine.AccountBalance(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.AccountBalance(ctx, req)
 }
 
 // HandleC2BCallback settles an inbound Daraja C2B payment.
 func (c *Client) HandleC2BCallback(ctx context.Context, tenantID string, raw []byte) (*PaymentIntent, bool, error) {
-	return c.Hub.Engine.HandleC2BCallback(ctx, tenantID, raw)
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.Engine.HandleC2BCallback(ctx, tenantID, raw)
 }
 
 // HandleB2CResult applies a Daraja B2C result to a payout.
 func (c *Client) HandleB2CResult(ctx context.Context, tenantID string, raw []byte) (*Payout, bool, error) {
-	return c.Hub.Engine.HandleB2CResult(ctx, tenantID, raw)
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.Engine.HandleB2CResult(ctx, tenantID, raw)
 }
 
 // HandleReversalResult applies a Daraja reversal result to a payment.
 func (c *Client) HandleReversalResult(ctx context.Context, tenantID string, raw []byte) (*PaymentIntent, bool, error) {
-	return c.Hub.Engine.HandleReversalResult(ctx, tenantID, raw)
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.Engine.HandleReversalResult(ctx, tenantID, raw)
 }
 
 // AirtelSTKPush initiates an Airtel Money collection prompt.
 func (c *Client) AirtelSTKPush(ctx context.Context, req STKPushRequest) (*PaymentIntent, error) {
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
 	req.Rail = RailAirtelMoney
-	return c.Hub.Engine.InitiateSTKPush(ctx, req)
+	return h.Engine.InitiateSTKPush(ctx, req)
 }
 
 // AirtelPayout disburses funds via Airtel Money.
 func (c *Client) AirtelPayout(ctx context.Context, req AirtelPayoutRequest) (*Payout, error) {
-	return c.Hub.Engine.InitiateAirtelPayout(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.InitiateAirtelPayout(ctx, req)
 }
 
 // AirtelRefund reverses an Airtel Money collection.
 func (c *Client) AirtelRefund(ctx context.Context, req AirtelRefundRequest) (*PaymentIntent, error) {
-	return c.Hub.Engine.RefundAirtel(ctx, req)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.RefundAirtel(ctx, req)
 }
 
 // HandleAirtelCallback settles or fails a payment from an Airtel callback.
 func (c *Client) HandleAirtelCallback(ctx context.Context, tenantID string, raw []byte) (*PaymentIntent, bool, error) {
-	return c.Hub.Engine.HandleAirtelCallback(ctx, tenantID, raw)
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.Engine.HandleAirtelCallback(ctx, tenantID, raw)
 }
 
 // AirtelTransactionStatus queries an Airtel transaction.
 func (c *Client) AirtelTransactionStatus(ctx context.Context, tenantID, msisdn, transactionID string) (*AirtelTransactionStatus, error) {
-	return c.Hub.Engine.QueryAirtelTransaction(ctx, tenantID, msisdn, transactionID)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.QueryAirtelTransaction(ctx, tenantID, msisdn, transactionID)
 }
 
 // AirtelBalance queries an Airtel wallet balance.
 func (c *Client) AirtelBalance(ctx context.Context, tenantID, msisdn string) (*AirtelBalanceResponse, error) {
-	return c.Hub.Engine.QueryAirtelBalance(ctx, tenantID, msisdn)
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.QueryAirtelBalance(ctx, tenantID, msisdn)
 }

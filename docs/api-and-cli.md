@@ -7,7 +7,7 @@
 - `kenya-payments stk-push --phone 0712345678 --order ORD-1 --amount-cents 150000`
 - `kenya-payments trial-balance --db-dialect sqlite --db-dsn payments.db --tenant gck`
 - `kenya-payments verify [--db-dialect sqlite --db-dsn payments.db]`
-- `kenya-payments serve --addr :8093 [--db-dialect sqlite --db-dsn payments.db]`
+- `kenya-payments serve --addr 127.0.0.1:8093 [--auth-token secret] [--db-dialect sqlite --db-dsn payments.db]`
 
 ## M-Pesa endpoints
 
@@ -35,6 +35,13 @@
 | `POST /v1/airtel/balance` | `{tenant_id, msisdn}` |
 | `POST /v1/webhooks/airtel` | Signed Airtel callback (`X-Airtel-Signature`) |
 
+Mutating endpoints fail closed (503) until `Config.APIAuthToken` is configured
+(`Authorization: Bearer <token>`), host middleware marks the request via
+`api.WithAuthenticated`, or `AllowUnauthenticatedMutations` is set for local
+development. Read endpoints require `tenant_id`.
+
 All endpoints accept a maximum 1 MiB request body (override with
 `api.ServerOptions.MaxRequestBodyBytes`). Webhook endpoints honor the
-authentication secrets described in `docs/mpesa-daraja-and-rails.md`.
+authentication secrets described in `docs/mpesa-daraja-and-rails.md`. M-Pesa
+webhooks return 503 until `Config.MpesaWebhookSecret` is configured; the CLI
+and `kp.NewMemoryClient()` opt into unauthenticated webhooks for local use.

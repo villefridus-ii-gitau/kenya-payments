@@ -21,7 +21,7 @@ import kp "github.com/kenya-payments/kenya-payments"
 
 // Stateless helpers.
 phone, err := kp.NormalizePhone("0712345678") // "254712345678"
-cents := kp.FromMajor(1500.50)               // 150050
+cents := kp.FromMajor(1500)                 // 150000 (M-Pesa sends whole KES)
 vat, total := kp.CalculateVAT(cents, false)   // 24008, 174058
 
 // Stateful payment operations.
@@ -35,11 +35,11 @@ client.VerifyAuditChain(ctx, "demo")
 
 // Full M-Pesa & Airtel rails from the same import.
 client.RegisterC2BURLs(ctx, kp.C2BRegisterRequest{TenantID: "demo", ShortCode: "174379"})
-client.SimulateC2B(ctx, kp.C2BSimulateRequest{TenantID: "demo", Phone: phone, AmountCents: cents})
+client.SimulateC2B(ctx, kp.C2BSimulateRequest{TenantID: "demo", MSISDN: phone, AmountCents: cents})
 client.InitiateB2B(ctx, kp.B2BRequest{TenantID: "demo", RecipientShortCode: "600000", AmountCents: cents})
 client.ReversePayment(ctx, kp.ReversalRequest{TenantID: "demo", TransactionID: "RKT1"})
 client.AirtelSTKPush(ctx, kp.STKPushRequest{TenantID: "demo", OrderReference: "ORD-2", Phone: phone, AmountCents: cents})
-client.AirtelPayout(ctx, kp.AirtelPayoutRequest{TenantID: "demo", PayoutID: "po-1", RecipientID: "CG-1", Phone: phone, AmountCents: cents})
+client.AirtelPayout(ctx, kp.AirtelPayoutRequest{TenantID: "demo", PayoutID: "po-1", RecipientID: "CG-1", MSISDN: phone, AmountCents: cents})
 client.AirtelRefund(ctx, kp.AirtelRefundRequest{TenantID: "demo", OriginalTransactionID: "AT1", AmountCents: cents})
 
 // One-line HTTP mounting on a host application's mux (all endpoints included).
@@ -53,6 +53,20 @@ All root types are Go aliases of the internal types, so they interoperate with
 the granular packages (`gateway`, `ledger`, `store`, …) when needed. See
 [`example_test.go`](example_test.go) for runnable examples.
 
+### Provider, rail and status names
+
+Gateways write different provider labels (`mpesa`, `mpesa_daraja`,
+`mpesa_b2c`, `airtel_money_ke`, `card_gateway`, `bank_pesalink`). The library
+matches provider families, so `kp.NormalizeProvider("M-Pesa")`,
+`"mpesa_daraja"` and even the typo `"mpsea"` all resolve to `mpesa`, and
+`Reconcile(ctx, tenant, provider, lines)` cannot be fooled into producing an
+empty but authoritative-looking report by a misspelled provider. Unknown
+provider names are rejected with a clear error. `kp.NormalizeRail` and
+`kp.NormalizeStatus` apply the same case/separator/typo tolerance to rails and
+statuses; unknown rails are rejected instead of silently choosing M-Pesa.
+HTTP list filters (`?rail=`, `?status=`), route categories (`?category=mpse`)
+and reconciliation requests use the same normalization.
+
 ## Quick Start
 
 ```bash
@@ -61,21 +75,27 @@ go test -race -cover ./...
 go build -o bin/kenya-payments ./cli
 
 ./bin/kenya-payments verify --db-dialect sqlite --db-dsn ./payments.db --tenant gck
-./bin/kenya-payments serve --addr :8093 --db-dialect sqlite --db-dsn ./payments.db
+./bin/kenya-payments serve --addr 127.0.0.1:8093 --auth-token dev-secret --db-dialect sqlite --db-dsn ./payments.db
 ```
 
 ## Security, performance & portability notes
 
-- **Fail-closed webhooks**: card webhook HMAC verification rejects requests when no
-  secret is configured and rejects algorithm/prefix mismatches. M-Pesa STK webhooks
-  can be authenticated with `Config.MpesaWebhookSecret` via `X-KP-Webhook-Token`
-  or `X-KP-Webhook-Signature` (HMAC-SHA256/SHA512). Tokens are compared in constant time.
+- **Fail-closed webhooks**: card/Airtel webhook HMAC verification rejects requests
+  when no secret is configured. M-Pesa webhooks likewise fail closed (503) unless
+  `Config.MpesaWebhookSecret` is set; send `X-KP-Webhook-Token` or
+  `X-KP-Webhook-Signature` (HMAC-SHA256/SHA512, compared in constant time).
+  `kp.NewMemoryClient()` sets `AllowUnauthenticatedWebhooks` for local tests and
+  examples only — never enable it on an Internet-facing server.
 - **Bounded inputs**: all API JSON bodies and provider HTTP responses are size-limited
   (1 MiB default, configurable with `api.ServerOptions.MaxRequestBodyBytes`); errors
   echo at most 4 KiB of untrusted provider text. HTTP clients enforce TLS 1.2 minimum.
 - **Mount-time middleware**: `api.MountOptions.Middleware` / `api.ServerOptions.Middleware`
-  is the hook for authentication, rate limiting and request logging. The core API does
-  not authenticate callers, so mount it behind your host app's auth layer.
+  is the hook for authentication, rate limiting and request logging. Mutating endpoints
+  (payments, payouts, invoices, refunds, reconciliation and `/v1/verify/run`) fail closed
+  with 503 unless `Config.APIAuthToken` is set (`Authorization: Bearer <token>`), host
+  middleware authenticates the request, or `AllowUnauthenticatedMutations` is explicitly
+  enabled for local development (`kp.NewMemoryClient()` and the CLI do this). Webhooks
+  are authenticated independently by their provider secrets.
 - **Index-backed lookups**: payment lookup by checkout ID, order reference or
   idempotency key avoids full-table scans, with a scan fallback for data written by
   other processes. `go test ./store -bench BenchmarkPaymentLookup` measures the hot path.

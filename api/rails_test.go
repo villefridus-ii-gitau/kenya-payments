@@ -19,6 +19,9 @@ import (
 func newRailTestServer(t *testing.T, cfg payments.Config) (*api.Server, *payments.PaymentHub) {
 	t.Helper()
 	cfg.AutoMigrate = true
+	if cfg.MpesaWebhookSecret == "" {
+		cfg.AllowUnauthenticatedWebhooks = true
+	}
 	hub, err := payments.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +36,7 @@ func doRail(t *testing.T, h http.Handler, path string, payload any) (int, map[st
 }
 
 func TestAllMpesaEndpointsOverHTTP(t *testing.T) {
-	h, _ := newRailTestServer(t, payments.Config{})
+	h, _ := newRailTestServer(t, payments.Config{AllowUnauthenticatedMutations: true})
 	ctx := context.Background()
 
 	code, body := doRail(t, h, routes.PathMpesaSTKQuery, map[string]any{"tenant_id": "api", "checkout_request_id": "ws_CO_1"})
@@ -91,7 +94,7 @@ func TestAllMpesaEndpointsOverHTTP(t *testing.T) {
 }
 
 func TestC2BB2CReversalWebhooksOverHTTP(t *testing.T) {
-	h, hub := newRailTestServer(t, payments.Config{MpesaWebhookSecret: "wh-secret"})
+	h, hub := newRailTestServer(t, payments.Config{AllowUnauthenticatedMutations: true, MpesaWebhookSecret: "wh-secret"})
 	ctx := context.Background()
 
 	c2bBody, _ := json.Marshal(map[string]any{
@@ -138,7 +141,7 @@ func TestC2BB2CReversalWebhooksOverHTTP(t *testing.T) {
 }
 
 func TestAllAirtelEndpointsOverHTTP(t *testing.T) {
-	h, hub := newRailTestServer(t, payments.Config{AirtelWebhookSecret: "air-secret"})
+	h, hub := newRailTestServer(t, payments.Config{AllowUnauthenticatedMutations: true, AirtelWebhookSecret: "air-secret"})
 	tenant := "air-api"
 
 	code, body := doRail(t, h, routes.PathAirtelSTK, map[string]any{

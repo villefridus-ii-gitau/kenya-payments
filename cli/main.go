@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -19,15 +20,16 @@ import (
 )
 
 func main() {
+	defer closeHubs()
 	if len(os.Args) < 2 {
 		printUsage()
-		os.Exit(1)
+		exitWith(1)
 	}
 	switch os.Args[1] {
 	case "routes":
 		fs := flag.NewFlagSet("routes", flag.ExitOnError)
 		cat := fs.String("category", "all", "Route category")
-		_ = fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		list, err := routes.ResolvePredefined(*cat)
 		must(err)
 		printJSON(list)
@@ -38,9 +40,8 @@ func main() {
 		dsn := fs.String("db-dsn", "payments.db", "Database DSN")
 		prefix := fs.String("table-prefix", "kp_", "Table prefix")
 		schema := fs.String("db-schema", "", "Optional SQL schema")
-		_ = fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		h := openHub(*dialect, *dsn, *prefix, *schema)
-		defer h.Close()
 		fmt.Printf("Migrated Kenya Payments tables cleanly (%s)\n", h.Store.DriverInfo())
 
 	case "stk-push":
@@ -52,9 +53,8 @@ func main() {
 		phone := fs.String("phone", "", "Kenyan phone number")
 		ord := fs.String("order", "ORD-1", "Order reference")
 		amt := fs.Int64("amount-cents", 10000, "Amount in KES cents")
-		_ = fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		h := openHub(*dialect, *dsn, *prefix, "")
-		defer h.Close()
 		pi, err := h.Engine.InitiateSTKPush(context.Background(), engine.STKPushRequest{
 			TenantID: *tenant, OrderReference: *ord, Phone: *phone, AmountCents: *amt,
 		})
@@ -68,14 +68,13 @@ func main() {
 		prefix := fs.String("table-prefix", "kp_", "Table prefix")
 		tenant := fs.String("tenant", "default", "Tenant ID")
 		currency := fs.String("currency", "KES", "Currency")
-		_ = fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		h := openHub(*dialect, *dsn, *prefix, "")
-		defer h.Close()
 		tb, err := h.Ledger.GetTrialBalance(context.Background(), *tenant, *currency)
 		must(err)
 		printJSON(tb)
 		if !tb.Balanced {
-			os.Exit(2)
+			exitWith(2)
 		}
 
 	case "verify-audit":
@@ -84,14 +83,13 @@ func main() {
 		dsn := fs.String("db-dsn", "", "Database DSN")
 		prefix := fs.String("table-prefix", "kp_", "Table prefix")
 		tenant := fs.String("tenant", "default", "Tenant ID")
-		_ = fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		h := openHub(*dialect, *dsn, *prefix, "")
-		defer h.Close()
 		ver, err := h.Audit.VerifyChain(context.Background(), *tenant)
 		must(err)
 		printJSON(ver)
 		if !ver.Valid {
-			os.Exit(2)
+			exitWith(2)
 		}
 
 	case "verify":
@@ -102,9 +100,8 @@ func main() {
 		baseURL := fs.String("base-url", "", "Optional running server URL")
 		tenant := fs.String("tenant", "cli-verify", "Tenant ID")
 		asJSON := fs.Bool("json", false, "Print JSON")
-		_ = fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		h := openHub(*dialect, *dsn, *prefix, "")
-		defer h.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		rep, err := verify.NewRunner(verify.Options{
@@ -117,36 +114,101 @@ func main() {
 			fmt.Print(rep.FormatText())
 		}
 		if !rep.Passed {
-			os.Exit(2)
+			exitWith(2)
 		}
 
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
-		addr := fs.String("addr", ":8093", "HTTP listen address")
+		addr := fs.String("addr", "127.0.0.1:8093", "HTTP listen address")
+		authToken := fs.String("auth-token", "", "Require Authorization: Bearer <token> on every request")
 		dialect := fs.String("db-dialect", "sqlite", "DB dialect")
 		dsn := fs.String("db-dsn", "", "Database DSN")
 		prefix := fs.String("table-prefix", "kp_", "Table prefix")
 		schema := fs.String("db-schema", "", "Optional SQL schema")
-		_ = fs.Parse(os.Args[2:])
+		parseFlags(fs, os.Args[2:])
 		h := openHub(*dialect, *dsn, *prefix, *schema)
-		defer h.Close()
 		fmt.Printf("kenya-payments listening on http://localhost%s (store=%s)\n", *addr, h.Store.DriverInfo())
-		must(http.ListenAndServe(*addr, api.NewServer(h)))
+		opts := api.ServerOptions{}
+		if *authToken != "" {
+			opts.Middleware = bearerAuth(*authToken)
+		}
+		must(http.ListenAndServe(*addr, api.NewServerWithOptions(h, opts)))
 
 	default:
 		printUsage()
-		os.Exit(1)
+		exitWith(1)
 	}
 }
 
+// parseFlags rejects positional arguments because Go's flag package stops at
+// the first one; silently ignoring later flags made CLI misuse confusing.
+func parseFlags(fs *flag.FlagSet, args []string) {
+	if err := fs.Parse(args); err != nil {
+		exitWith(2)
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unexpected argument %q; flags must precede arguments\n", fs.Arg(0))
+		exitWith(2)
+	}
+}
+
+// bearerAuth rejects unauthenticated requests to the development server.
+// The core API deliberately performs no authentication of its own, so the CLI
+// must install middleware when --auth-token is provided.
+func bearerAuth(token string) func(http.Handler) http.Handler {
+	wantBearer := []byte("Bearer " + token)
+	wantToken := []byte(token)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			providedBearer := []byte(r.Header.Get("Authorization"))
+			providedToken := []byte(r.Header.Get("X-Auth-Token"))
+			if subtle.ConstantTimeCompare(providedBearer, wantBearer) == 1 ||
+				subtle.ConstantTimeCompare(providedToken, wantToken) == 1 {
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		})
+	}
+}
+
+// openHubs tracks every hub so an early exit (usage error, failed
+// verification, provider error) still closes its database cleanly.
+var openHubs []*payments.PaymentHub
+
+func closeHubs() {
+	for i := len(openHubs) - 1; i >= 0; i-- {
+		if openHubs[i] != nil {
+			_ = openHubs[i].Close()
+		}
+	}
+	openHubs = nil
+}
+
+func exitWith(code int) {
+	closeHubs()
+	os.Exit(code)
+}
+
 func openHub(dialect, dsn, prefix, schema string) *payments.PaymentHub {
-	cfg := payments.Config{TablePrefix: prefix, SchemaName: schema, AutoMigrate: true}
-	if dialect != "memory" && dsn != "" {
+	cfg := payments.Config{
+		TablePrefix: prefix, SchemaName: schema, AutoMigrate: true,
+		// The CLI is a loopback development tool; its serve command binds to
+		// 127.0.0.1 by default.
+		AllowUnauthenticatedWebhooks:  true,
+		AllowUnauthenticatedMutations: true,
+	}
+	if dialect != "memory" {
+		if dsn == "" {
+			must(fmt.Errorf("--db-dsn is required when --db-dialect is %q (use --db-dialect memory for an ephemeral store)", dialect))
+		}
 		cfg.Dialect = sqlstore.Dialect(dialect)
 		cfg.DSN = dsn
 	}
 	h, err := payments.New(cfg)
 	must(err)
+	openHubs = append(openHubs, h)
 	return h
 }
 
@@ -158,7 +220,7 @@ func printJSON(v any) {
 func must(err error) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		exitWith(1)
 	}
 }
 
@@ -172,5 +234,5 @@ Usage:
   kenya-payments trial-balance --db-dialect sqlite --db-dsn payments.db --tenant gck
   kenya-payments verify-audit --db-dialect sqlite --db-dsn payments.db --tenant gck
   kenya-payments verify [--db-dialect sqlite --db-dsn payments.db] [--base-url http://localhost:8093]
-  kenya-payments serve --addr :8093 [--db-dialect sqlite --db-dsn payments.db]`)
+  kenya-payments serve --addr 127.0.0.1:8093 [--auth-token secret] [--db-dialect sqlite --db-dsn payments.db]`)
 }

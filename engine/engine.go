@@ -6,7 +6,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/kenya-payments/kenya-payments/ledger"
 	"github.com/kenya-payments/kenya-payments/money"
 	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/kenya-payments/kenya-payments/store/nosql"
 )
 
 type STKPushRequest struct {
@@ -86,45 +90,72 @@ func New(st store.Store, led *ledger.Service, aud *audit.Logger, stk gateway.STK
 }
 
 // NewWithCapabilities wires the extended M-Pesa and Airtel capability set.
+// isNil treats typed-nil interfaces (for example (*MockGateway)(nil)) as
+// absent, matching payments.New's behavior for direct engine.New callers.
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func NewWithCapabilities(st store.Store, led *ledger.Service, aud *audit.Logger, stk gateway.STKProvider, b2c gateway.B2CProvider, card gateway.CardProvider, caps Capabilities) *Engine {
+	// A nil dependency is a common integration mistake. Defaulting to an
+	// in-memory store and a ledger bound to that same store keeps the engine
+	// fully functional instead of panicking on the first operation.
+	if isNil(st) {
+		st = nosql.NewMemoryStore()
+	}
+	if isNil(led) {
+		led = ledger.NewService(st)
+	}
+	if isNil(aud) {
+		aud = nil
+	}
 	mock := gateway.NewMockGateway()
-	if stk == nil {
+	if isNil(stk) {
 		stk = mock
 	}
-	if b2c == nil {
+	if isNil(b2c) {
 		b2c = mock
 	}
-	if card == nil {
+	if isNil(card) {
 		card = mock
 	}
-	if caps.Airtel == nil {
+	if isNil(caps.Airtel) {
 		caps.Airtel = mock
 	}
-	if caps.STKQuery == nil {
+	if isNil(caps.STKQuery) {
 		caps.STKQuery = mock
 	}
-	if caps.C2B == nil {
+	if isNil(caps.C2B) {
 		caps.C2B = mock
 	}
-	if caps.B2B == nil {
+	if isNil(caps.B2B) {
 		caps.B2B = mock
 	}
-	if caps.Reversal == nil {
+	if isNil(caps.Reversal) {
 		caps.Reversal = mock
 	}
-	if caps.Status == nil {
+	if isNil(caps.Status) {
 		caps.Status = mock
 	}
-	if caps.Balance == nil {
+	if isNil(caps.Balance) {
 		caps.Balance = mock
 	}
-	if caps.Disbursement == nil {
+	if isNil(caps.Disbursement) {
 		caps.Disbursement = mock
 	}
-	if caps.Refund == nil {
+	if isNil(caps.Refund) {
 		caps.Refund = mock
 	}
-	if caps.AirtelTx == nil {
+	if isNil(caps.AirtelTx) {
 		caps.AirtelTx = mock
 	}
 	return &Engine{
@@ -134,18 +165,41 @@ func NewWithCapabilities(st store.Store, led *ledger.Service, aud *audit.Logger,
 }
 
 func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*store.PaymentIntent, error) {
+	req.TenantID = strings.TrimSpace(req.TenantID)
 	if req.TenantID == "" || strings.TrimSpace(req.OrderReference) == "" {
 		return nil, fmt.Errorf("tenant_id and order_reference are required")
 	}
+	if err := validateFeeBps(req.PlatformFeeBps); err != nil {
+		return nil, err
+	}
 	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
+		return nil, err
+	}
+	if err := validateWholeShillings(req.AmountCents); err != nil {
 		return nil, err
 	}
 	msisdn, err := money.NormalizeKenyanMSISDN(req.Phone)
 	if err != nil {
 		return nil, err
 	}
+	rail, err := store.NormalizeRail(string(req.Rail))
+	if err != nil {
+		return nil, err
+	}
+	if rail != store.RailMpesaSTK && rail != store.RailAirtelMoney {
+		return nil, fmt.Errorf("rail %q is not supported for STK push", req.Rail)
+	}
+
+	// Serialize the check/provider/save sequence: two concurrent callers with
+	// the same idempotency key must not trigger two provider charges.
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if req.IdempotencyKey != "" {
-		if ex, err := e.store.GetPaymentByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey); err == nil && ex != nil {
+		ex, err := e.store.GetPaymentByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if ex != nil {
 			return ex, nil
 		}
 	}
@@ -156,40 +210,59 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 	}
 	fee, ben := money.SplitAmount(req.AmountCents, req.PlatformFeeBps)
 	stkProvider := e.stk
-	rail := store.RailMpesaSTK
-	if req.Rail == store.RailAirtelMoney {
-		rail, stkProvider = store.RailAirtelMoney, e.caps.Airtel
+	if rail == store.RailAirtelMoney {
+		stkProvider = e.caps.Airtel
 	}
 	res, err := stkProvider.InitiateSTKPush(ctx, gateway.STKRequest{
 		TenantID: req.TenantID, PaymentID: payID, MSISDN: msisdn,
-		AmountKES: (req.AmountCents + 50) / 100, AccountRef: req.OrderReference, Description: req.Description,
+		AmountKES: req.AmountCents / 100, AccountRef: req.OrderReference, Description: req.Description,
 	})
 	if err != nil {
 		return nil, err
+	}
+	provider := res.Provider
+	if rail == store.RailAirtelMoney {
+		// The mock adapter reports "mpesa"; tag from the resolved rail so an
+		// Airtel payment is never reconciled as an M-Pesa payment.
+		provider = "airtel_money_ke"
 	}
 	now := time.Now().UTC()
 	pi := &store.PaymentIntent{
 		ID: payID, TenantID: req.TenantID, IdempotencyKey: req.IdempotencyKey,
 		OrderReference: req.OrderReference, InvoiceID: req.InvoiceID,
-		Rail: rail, Provider: res.Provider, Currency: "KES",
+		Rail: rail, Provider: provider, Currency: "KES",
 		AmountCents: req.AmountCents, PlatformFeeBps: req.PlatformFeeBps,
 		PlatformFeeCents: fee, BeneficiaryCents: ben, BeneficiaryAccount: req.BeneficiaryAccount,
 		CustomerPhone: msisdn, CheckoutRequestID: res.CheckoutRequestID, MerchantRequestID: res.MerchantRequestID,
 		Status: store.StatusPending, CreatedAt: now, UpdatedAt: now, Metadata: req.Metadata,
 	}
-	if err := e.store.SavePayment(ctx, pi); err != nil {
+	pi, err = e.savePaymentIdempotent(ctx, req.TenantID, req.IdempotencyKey, pi)
+	if err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "payment.stk.initiated", "payment", pi.ID, map[string]any{"amount_cents": pi.AmountCents, "order_ref": pi.OrderReference})
+	if err := e.log(ctx, req.TenantID, "payment.stk.initiated", "payment", pi.ID, map[string]any{"amount_cents": pi.AmountCents, "order_ref": pi.OrderReference}); err != nil {
+		return nil, err
+	}
 	return pi, nil
 }
 
 func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) (*store.PaymentIntent, error) {
-	if req.TenantID == "" || req.Email == "" || req.AmountCents <= 0 {
-		return nil, fmt.Errorf("tenant_id, email, and positive amount_cents are required")
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	req.Email = strings.TrimSpace(req.Email)
+	if req.TenantID == "" || !strings.Contains(req.Email, "@") || req.AmountCents <= 0 {
+		return nil, fmt.Errorf("tenant_id, a valid email, and positive amount_cents are required")
 	}
+	if err := validateFeeBps(req.PlatformFeeBps); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if req.IdempotencyKey != "" {
-		if ex, err := e.store.GetPaymentByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey); err == nil && ex != nil {
+		ex, err := e.store.GetPaymentByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if ex != nil {
 			return ex, nil
 		}
 	}
@@ -219,10 +292,13 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 		CustomerEmail: req.Email, CheckoutURL: res.CheckoutURL, CheckoutRequestID: res.Reference,
 		Status: store.StatusPending, CreatedAt: now, UpdatedAt: now,
 	}
-	if err := e.store.SavePayment(ctx, pi); err != nil {
+	pi, err = e.savePaymentIdempotent(ctx, req.TenantID, req.IdempotencyKey, pi)
+	if err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "payment.card.initiated", "payment", pi.ID, map[string]any{"amount_cents": pi.AmountCents})
+	if err := e.log(ctx, req.TenantID, "payment.card.initiated", "payment", pi.ID, map[string]any{"amount_cents": pi.AmountCents}); err != nil {
+		return nil, err
+	}
 	return pi, nil
 }
 
@@ -236,52 +312,79 @@ func (e *Engine) HandleMpesaSTKCallback(ctx context.Context, rawBody []byte) (*s
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	eventKey := parsed.CheckoutRequestID + "::" + parsed.MpesaReceipt
+	// Include the outcome and receipt so a failure callback cannot poison the
+	// replay key for a later success, while exact redeliveries are still
+	// deduplicated.
+	eventKey := fmt.Sprintf("mpesa_stk::%s::%d::%s", parsed.CheckoutRequestID, parsed.ResultCode, parsed.MpesaReceipt)
 	if dup, _ := e.store.HasWebhookEvent(ctx, "mpesa_stk", eventKey); dup {
 		pi, err := e.store.GetPaymentByCheckoutRequestID(ctx, parsed.CheckoutRequestID)
-		return pi, true, err
+		if err != nil {
+			return nil, true, err
+		}
+		if pi == nil {
+			return nil, true, store.ErrNotFound
+		}
+		return pi, true, nil
 	}
 
 	pi, err := e.store.GetPaymentByCheckoutRequestID(ctx, parsed.CheckoutRequestID)
-	if err != nil {
+	if err != nil || pi == nil {
+		if err == nil {
+			err = store.ErrNotFound
+		}
 		return nil, false, err
 	}
-	whID, err := randID("wh")
-	if err != nil {
-		return nil, false, err
-	}
-	_ = e.store.SaveWebhookEvent(ctx, &store.WebhookRecord{
-		ID: whID, TenantID: pi.TenantID, Provider: "mpesa_stk", EventKey: eventKey, ReceivedAt: time.Now().UTC(),
-	})
-
 	if pi.Status == store.StatusSucceeded {
 		return pi, true, nil
+	}
+	if pi.Status == store.StatusRefunded || pi.Status == store.StatusReversed || pi.Status == store.StatusFailed {
+		return nil, false, fmt.Errorf("payment %s is %s; late callback cannot change its state", pi.ID, pi.Status)
 	}
 
 	now := time.Now().UTC()
 	pi.UpdatedAt = now
 	if parsed.ResultCode == 0 {
-		pi.Status = store.StatusSucceeded
-		pi.ExternalRef = parsed.MpesaReceipt
-		pi.PaidAt = &now
-		if err := e.store.SavePayment(ctx, pi); err != nil {
+		if err := validateCallbackAmount(pi.AmountCents, parsed.AmountKES); err != nil {
+			pi.Status = store.StatusFailed
+			pi.FailureReason = err.Error()
+			if saveErr := e.store.SavePayment(ctx, pi); saveErr != nil {
+				return nil, false, saveErr
+			}
 			return nil, false, err
 		}
-		if err := e.postSettlementLedger(ctx, pi); err != nil {
+		if err := e.settlePayment(ctx, pi, parsed.MpesaReceipt); err != nil {
 			return nil, false, err
 		}
-		e.applyToInvoice(ctx, pi)
-		e.log(ctx, pi.TenantID, "payment.settled", "payment", pi.ID, map[string]any{"receipt": pi.ExternalRef, "amount_cents": pi.AmountCents})
 	} else {
 		pi.Status = store.StatusFailed
 		pi.FailureReason = parsed.ResultDesc
-		_ = e.store.SavePayment(ctx, pi)
-		e.log(ctx, pi.TenantID, "payment.failed", "payment", pi.ID, map[string]any{"reason": pi.FailureReason})
+		if err := e.store.SavePayment(ctx, pi); err != nil {
+			return nil, false, err
+		}
+		if err := e.log(ctx, pi.TenantID, "payment.failed", "payment", pi.ID, map[string]any{"reason": pi.FailureReason}); err != nil {
+			return nil, false, err
+		}
+	}
+	// Only mark the event as handled once all side effects have succeeded, so
+	// a transient storage failure does not permanently drop the webhook.
+	if err := e.saveWebhookEvent(ctx, pi.TenantID, "mpesa_stk", eventKey); err != nil {
+		return nil, false, err
 	}
 	return pi, false, nil
 }
 
 func (e *Engine) postSettlementLedger(ctx context.Context, pi *store.PaymentIntent) error {
+	// Settlement journals are keyed by payment ID; a retry after a partial
+	// failure must not post the same money movement twice.
+	existing, err := e.store.ListJournals(ctx, store.Filter{TenantID: pi.TenantID, RefID: pi.ID})
+	if err != nil {
+		return err
+	}
+	for _, j := range existing {
+		if j != nil && j.ReferenceType == "payment" {
+			return nil
+		}
+	}
 	clearing := "mpesa_clearing"
 	if pi.Rail == store.RailCard {
 		clearing = "card_clearing"
@@ -303,19 +406,55 @@ func (e *Engine) postSettlementLedger(ctx context.Context, pi *store.PaymentInte
 	} else {
 		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, CreditCents: pi.AmountCents})
 	}
-	_, err := e.ledger.PostJournal(ctx, pi.TenantID, "payment", pi.ID, "Settlement "+pi.ExternalRef, lines)
+	_, err = e.ledger.PostJournal(ctx, pi.TenantID, "payment", pi.ID, "Settlement "+pi.ExternalRef, lines)
+	if errors.Is(err, store.ErrAlreadyExists) {
+		return nil // another process already posted this settlement
+	}
 	return err
 }
 
-func (e *Engine) applyToInvoice(ctx context.Context, pi *store.PaymentIntent) {
-	if pi.InvoiceID == "" {
-		return
+// validateInvoiceCapacity rejects a settlement that would overpay its linked
+// invoice before any state (payment status, journal) is made durable.
+func (e *Engine) validateInvoiceCapacity(ctx context.Context, pi *store.PaymentIntent) error {
+	if pi.InvoiceID == "" || pi.AmountCents <= 0 {
+		return nil
 	}
 	inv, err := e.store.GetInvoice(ctx, pi.TenantID, pi.InvoiceID)
-	if err != nil {
-		return
+	if errors.Is(err, store.ErrNotFound) || (err == nil && inv == nil) {
+		return nil
 	}
-	inv.PaidCents += pi.AmountCents
+	if err != nil {
+		return err
+	}
+	paid, err := addCents(inv.PaidCents, pi.AmountCents, "invoice paid amount")
+	if err != nil {
+		return err
+	}
+	if paid > inv.TotalCents {
+		return fmt.Errorf("%w: payment %d cents would overpay invoice %s (paid %d of %d)", money.ErrAmountMismatch, pi.AmountCents, inv.ID, inv.PaidCents, inv.TotalCents)
+	}
+	return nil
+}
+
+func (e *Engine) applyToInvoice(ctx context.Context, pi *store.PaymentIntent) error {
+	if pi.InvoiceID == "" || pi.AmountCents <= 0 {
+		return nil
+	}
+	inv, err := e.store.GetInvoice(ctx, pi.TenantID, pi.InvoiceID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && inv == nil) {
+		return nil // the payment simply has no linked invoice
+	}
+	if err != nil {
+		return err
+	}
+	paid, err := addCents(inv.PaidCents, pi.AmountCents, "invoice paid amount")
+	if err != nil {
+		return err
+	}
+	if paid > inv.TotalCents {
+		return fmt.Errorf("%w: payment exceeds invoice total", money.ErrAmountMismatch)
+	}
+	inv.PaidCents = paid
 	if inv.PaidCents >= inv.TotalCents {
 		inv.Status = "paid"
 		now := time.Now().UTC()
@@ -323,25 +462,51 @@ func (e *Engine) applyToInvoice(ctx context.Context, pi *store.PaymentIntent) {
 	} else if inv.PaidCents > 0 {
 		inv.Status = "partial"
 	}
-	_ = e.store.SaveInvoice(ctx, inv)
+	return e.store.SaveInvoice(ctx, inv)
 }
 
 func (e *Engine) CreateInvoice(ctx context.Context, req CreateInvoiceRequest) (*store.Invoice, error) {
-	if req.TenantID == "" || req.CustomerID == "" || len(req.Lines) == 0 {
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" || strings.TrimSpace(req.CustomerID) == "" || len(req.Lines) == 0 {
 		return nil, fmt.Errorf("tenant_id, customer_id, and invoice lines required")
 	}
+	if req.DueInDays < 0 || req.DueInDays > 3650 {
+		return nil, fmt.Errorf("due_in_days must be between 0 and 3650")
+	}
+	// Normalize a copy so callers never find their request slice mutated.
+	lines := make([]store.InvoiceLine, len(req.Lines))
+	copy(lines, req.Lines)
 	var sub, vat int64
-	for i := range req.Lines {
-		ln := &req.Lines[i]
-		if ln.Quantity <= 0 {
+	for i := range lines {
+		ln := &lines[i]
+		if ln.Quantity < 0 {
+			return nil, fmt.Errorf("invoice line %d has a negative quantity", i+1)
+		}
+		if ln.Quantity == 0 {
 			ln.Quantity = 1
 		}
+		if ln.UnitPriceCents < 0 {
+			return nil, fmt.Errorf("invoice line %d has a negative unit price", i+1)
+		}
 		if ln.AmountCents == 0 {
+			if ln.UnitPriceCents > math.MaxInt64/ln.Quantity {
+				return nil, fmt.Errorf("invoice line %d amount overflows", i+1)
+			}
 			ln.AmountCents = ln.Quantity * ln.UnitPriceCents
 		}
+		if ln.AmountCents < 0 {
+			return nil, fmt.Errorf("invoice line %d has a negative amount", i+1)
+		}
 		lv, _ := money.CalculateKenyaVAT(ln.AmountCents, ln.VATExempt)
-		sub += ln.AmountCents
-		vat += lv
+		var err error
+		sub, err = addCents(sub, ln.AmountCents, "invoice subtotal")
+		if err != nil {
+			return nil, err
+		}
+		vat, err = addCents(vat, lv, "invoice VAT")
+		if err != nil {
+			return nil, err
+		}
 	}
 	now := time.Now().UTC()
 	dueDays := req.DueInDays
@@ -356,6 +521,10 @@ func (e *Engine) CreateInvoice(ctx context.Context, req CreateInvoiceRequest) (*
 		}
 		invNo = "INV-" + strings.ToUpper(rawID[1:9])
 	}
+	total, err := addCents(sub, vat, "invoice total")
+	if err != nil {
+		return nil, err
+	}
 	invID, err := randID("inv")
 	if err != nil {
 		return nil, err
@@ -364,17 +533,23 @@ func (e *Engine) CreateInvoice(ctx context.Context, req CreateInvoiceRequest) (*
 		ID: invID, TenantID: req.TenantID, InvoiceNumber: invNo,
 		CustomerID: req.CustomerID, CustomerName: req.CustomerName,
 		CustomerKRAPIN: req.CustomerKRAPIN, SupplierKRAPIN: req.SupplierKRAPIN,
-		Currency: "KES", Lines: req.Lines, SubtotalCents: sub, VATCents: vat, TotalCents: sub + vat,
+		Currency: "KES", Lines: lines, SubtotalCents: sub, VATCents: vat, TotalCents: total,
 		Status: "open", IssuedAt: now, DueAt: now.Add(time.Duration(dueDays) * 24 * time.Hour),
 	}
 	if err := e.store.SaveInvoice(ctx, inv); err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "invoice.created", "invoice", inv.ID, map[string]any{"total_cents": inv.TotalCents, "vat_cents": inv.VATCents})
+	if err := e.log(ctx, req.TenantID, "invoice.created", "invoice", inv.ID, map[string]any{"total_cents": inv.TotalCents, "vat_cents": inv.VATCents}); err != nil {
+		return nil, err
+	}
 	return inv, nil
 }
 
 func (e *Engine) RefundPayment(ctx context.Context, tenantID, paymentID, reason string) (*store.PaymentIntent, error) {
+	tenantID, paymentID = strings.TrimSpace(tenantID), strings.TrimSpace(paymentID)
+	if tenantID == "" || paymentID == "" {
+		return nil, fmt.Errorf("tenant_id and payment_id are required")
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	pi, err := e.store.GetPayment(ctx, tenantID, paymentID)
@@ -405,31 +580,45 @@ func (e *Engine) RefundPayment(ctx context.Context, tenantID, paymentID, reason 
 	} else {
 		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, DebitCents: pi.AmountCents})
 	}
-	if _, err := e.ledger.PostJournal(ctx, tenantID, "refund", pi.ID, "Refund "+reason, lines); err != nil {
+	if err := e.postJournalIdempotent(ctx, tenantID, "refund", pi.ID, "Refund "+reason, lines); err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
 	pi.Status = store.StatusRefunded
 	pi.RefundedAt = &now
 	pi.UpdatedAt = now
-	_ = e.store.SavePayment(ctx, pi)
-	e.log(ctx, tenantID, "payment.refunded", "payment", pi.ID, map[string]any{"reason": reason})
+	if err := e.store.SavePayment(ctx, pi); err != nil {
+		return nil, err
+	}
+	if err := e.log(ctx, tenantID, "payment.refunded", "payment", pi.ID, map[string]any{"reason": reason}); err != nil {
+		return nil, err
+	}
 	return pi, nil
 }
 
 func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*store.Payout, error) {
+	req.TenantID, req.RecipientID = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.RecipientID)
 	if req.TenantID == "" || req.RecipientID == "" {
 		return nil, fmt.Errorf("tenant_id and recipient_id required")
 	}
 	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
 		return nil, err
 	}
+	if err := validateWholeShillings(req.AmountCents); err != nil {
+		return nil, err
+	}
 	msisdn, err := money.NormalizeKenyanMSISDN(req.Phone)
 	if err != nil {
 		return nil, err
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if req.IdempotencyKey != "" {
-		if ex, err := e.store.GetPayoutByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey); err == nil && ex != nil {
+		ex, err := e.store.GetPayoutByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if ex != nil {
 			return ex, nil
 		}
 	}
@@ -449,7 +638,10 @@ func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*sto
 		src = "beneficiary:" + req.RecipientID
 	}
 	now := time.Now().UTC()
-	status := store.PaymentStatus(res.Status)
+	status, err := store.NormalizeStatus(res.Status)
+	if err != nil {
+		return nil, err
+	}
 	if status == "" {
 		status = store.StatusSucceeded
 	}
@@ -459,39 +651,154 @@ func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*sto
 		SourceAccount: src, Currency: "KES", AmountCents: req.AmountCents,
 		Rail: store.RailMpesaSTK, Provider: res.Provider,
 		OriginatorConversationID: res.OriginatorConversationID, ExternalRef: res.ConversationID,
-		Status: status, Reason: req.Remarks, CreatedAt: now, CompletedAt: &now,
+		Status: status, Reason: req.Remarks, CreatedAt: now,
 	}
-	if err := e.store.SavePayout(ctx, po); err != nil {
+	if status == store.StatusSucceeded {
+		po.CompletedAt = &now
+	}
+	po, err = e.savePayoutIdempotent(ctx, req.TenantID, req.IdempotencyKey, po)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := e.ledger.PostJournal(ctx, req.TenantID, "payout", po.ID, "B2C payout "+po.RecipientID, []store.LedgerLine{
+	if err := e.postJournalIdempotent(ctx, req.TenantID, "payout", po.ID, "B2C payout "+po.RecipientID, []store.LedgerLine{
 		{Account: src, Currency: "KES", DebitCents: po.AmountCents},
 		{Account: "mpesa_b2c_float", Currency: "KES", CreditCents: po.AmountCents},
 	}); err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "payout.b2c.sent", "payout", po.ID, map[string]any{"recipient": po.RecipientID, "amount_cents": po.AmountCents})
+	if err := e.log(ctx, req.TenantID, "payout.b2c.sent", "payout", po.ID, map[string]any{"recipient": po.RecipientID, "amount_cents": po.AmountCents}); err != nil {
+		return nil, err
+	}
 	return po, nil
 }
 
 // GetLedgerTrialBalance is a convenience accessor for verifying postings.
 func (e *Engine) GetLedgerTrialBalance(ctx context.Context, tenantID string) (*ledger.TrialBalance, error) {
+	if e == nil || e.ledger == nil {
+		return nil, fmt.Errorf("ledger is not configured")
+	}
 	return e.ledger.GetTrialBalance(ctx, tenantID, "KES")
 }
 
 // GetAuditVerifier is a convenience accessor for verifying the audit chain.
 func (e *Engine) GetAuditVerifier(ctx context.Context, tenantID string) (*audit.ChainVerification, error) {
+	if e == nil || e.audit == nil {
+		return nil, fmt.Errorf("audit logger is not configured")
+	}
 	return e.audit.VerifyChain(ctx, tenantID)
 }
 
-func (e *Engine) log(ctx context.Context, tenantID, action, resType, resID string, details map[string]any) {
+func (e *Engine) log(ctx context.Context, tenantID, action, resType, resID string, details map[string]any) error {
 	if e.audit == nil {
-		return
+		return nil
 	}
-	_, _ = e.audit.Record(ctx, audit.Event{
+	_, err := e.audit.Record(ctx, audit.Event{
 		TenantID: tenantID, ActorID: "engine", Action: action,
 		ResourceType: resType, ResourceID: resID, Details: details,
 	})
+	return err
+}
+
+// postJournalIdempotent treats a unique-key conflict as "another process
+// already posted this journal" so concurrent refunds/payouts/reversals remain
+// safe across connections.
+func (e *Engine) postJournalIdempotent(ctx context.Context, tenantID, refType, refID, memo string, lines []store.LedgerLine) error {
+	_, err := e.ledger.PostJournal(ctx, tenantID, refType, refID, memo, lines)
+	if errors.Is(err, store.ErrAlreadyExists) {
+		return nil
+	}
+	return err
+}
+
+// savePaymentIdempotent maps a database-level idempotency conflict (another
+// process won the race) to the already stored payment instead of returning a
+// confusing constraint error. The provider may still have been called by both
+// processes, but only one payment is ever persisted.
+func (e *Engine) savePaymentIdempotent(ctx context.Context, tenantID, key string, pi *store.PaymentIntent) (*store.PaymentIntent, error) {
+	err := e.store.SavePayment(ctx, pi)
+	if err == nil {
+		return pi, nil
+	}
+	if errors.Is(err, store.ErrAlreadyExists) && key != "" {
+		if existing, getErr := e.store.GetPaymentByIdempotencyKey(ctx, tenantID, key); getErr == nil && existing != nil {
+			return existing, nil
+		}
+	}
+	return nil, err
+}
+
+// savePayoutIdempotent is the payout equivalent of savePaymentIdempotent.
+func (e *Engine) savePayoutIdempotent(ctx context.Context, tenantID, key string, po *store.Payout) (*store.Payout, error) {
+	err := e.store.SavePayout(ctx, po)
+	if err == nil {
+		return po, nil
+	}
+	if errors.Is(err, store.ErrAlreadyExists) && key != "" {
+		if existing, getErr := e.store.GetPayoutByIdempotencyKey(ctx, tenantID, key); getErr == nil && existing != nil {
+			return existing, nil
+		}
+	}
+	return nil, err
+}
+
+// saveWebhookEvent is called only after a webhook's side effects have
+// succeeded, so a transient failure never marks an undelivered event as
+// handled. Its error is propagated so retries are not silently dropped.
+func (e *Engine) saveWebhookEvent(ctx context.Context, tenantID, provider, eventKey string) error {
+	id, err := randID("wh")
+	if err != nil {
+		return err
+	}
+	return e.store.SaveWebhookEvent(ctx, &store.WebhookRecord{
+		ID: id, TenantID: tenantID, Provider: provider, EventKey: eventKey, ReceivedAt: time.Now().UTC(),
+	})
+}
+
+// validateWholeShillings keeps the amount sent to Daraja/Airtel (whole KES)
+// identical to the cents stored in the payment intent and ledger. Without it a
+// payment of KES 1500.50 was stored as 150050 cents but sent as KES 1500.
+func validateWholeShillings(cents int64) error {
+	if cents%100 != 0 {
+		return fmt.Errorf("%w: got %s", money.ErrNonWholeShilling, money.Format(cents, "KES"))
+	}
+	return nil
+}
+
+// validateCallbackAmount rejects a successful callback whose reported amount
+// differs from the amount booked for the payment.
+func validateCallbackAmount(cents int64, reportedKES float64) error {
+	if math.IsNaN(reportedKES) || math.IsInf(reportedKES, 0) {
+		return fmt.Errorf("%w: non-finite callback amount %v", money.ErrAmountMismatch, reportedKES)
+	}
+	if reportedKES <= 0 {
+		return nil // optional metadata; absence is not a mismatch
+	}
+	expected := float64(cents) / 100
+	if math.Abs(reportedKES-expected) > 0.005 {
+		return fmt.Errorf("%w: callback %.2f KES, stored %.2f KES", money.ErrAmountMismatch, reportedKES, expected)
+	}
+	return nil
+}
+
+// validateFeeBps rejects marketplace fees outside 0..10000 basis points. Values
+// outside that range used to be silently clamped by SplitAmount, taking the
+// whole payment or ignoring the fee without telling the caller.
+func validateFeeBps(bps int) error {
+	if bps < 0 || bps > 10000 {
+		return fmt.Errorf("platform_fee_bps must be between 0 and 10000 (got %d)", bps)
+	}
+	return nil
+}
+
+// addCents performs checked int64 addition for monetary values.
+func addCents(a, b int64, what string) (int64, error) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, fmt.Errorf("%s overflows int64 cents", what)
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, fmt.Errorf("%s overflows int64 cents", what)
+	}
+	return a + b, nil
 }
 
 // randID never falls back to a predictable source: if the OS CSPRNG fails the

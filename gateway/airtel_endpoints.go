@@ -49,13 +49,17 @@ func (a *AirtelMoney) QueryTransaction(ctx context.Context, msisdn, transactionI
 	tx := out.Transaction
 	id := fmt.Sprint(firstNonNil(tx.ID, transactionID))
 	status := firstNonEmpty(tx.Status, out.Status)
-	amountRaw := ""
-	if tx.Amount != nil {
-		amountRaw = fmt.Sprint(tx.Amount)
-	} else if out.Amount != nil {
-		amountRaw = fmt.Sprint(out.Amount)
+	amountRaw := jsonAmountString(tx.Amount)
+	if amountRaw == "" {
+		amountRaw = jsonAmountString(out.Amount)
 	}
-	amount, _ := parseKESAmountToCents(amountRaw)
+	amount := int64(0)
+	if amountRaw != "" {
+		amount, err = parseKESAmountToCents(amountRaw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid Airtel transaction amount: %w", err)
+		}
+	}
 	return &AirtelTransactionStatus{
 		TransactionID: id, Status: status, AmountCents: amount,
 		Currency: firstNonEmpty(tx.Currency, out.Currency, "KES"),
@@ -92,7 +96,13 @@ func (a *AirtelMoney) QueryBalance(ctx context.Context, msisdn string) (*AirtelB
 	if raw == nil {
 		raw = out.BalanceInfo.Balance
 	}
-	amount, _ := parseKESAmountToCents(fmt.Sprint(raw))
+	amount := int64(0)
+	if raw != nil {
+		amount, err = parseKESAmountToCents(jsonAmountString(raw))
+		if err != nil {
+			return nil, fmt.Errorf("invalid Airtel balance: %w", err)
+		}
+	}
 	return &AirtelBalanceResponse{
 		MSISDN: phone, Currency: firstNonEmpty(out.Currency, out.BalanceInfo.Currency, "KES"),
 		BalanceCents: amount,

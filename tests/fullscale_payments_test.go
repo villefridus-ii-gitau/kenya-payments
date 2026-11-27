@@ -40,13 +40,14 @@ func TestFullScaleMultiDatabaseKenyaPayments(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hub, err := payments.New(payments.Config{
-		SharedSQLDB:    hostDB,
-		Dialect:        sqlstore.DialectSQLite,
-		TablePrefix:    "kp_",
-		AuditDBDialect: sqlstore.DialectSQLite,
-		AuditDBDSN:     auditDBPath,
-		AutoMigrate:    true,
+	hub, err := payments.New(payments.Config{AllowUnauthenticatedMutations: true,
+		SharedSQLDB:                  hostDB,
+		Dialect:                      sqlstore.DialectSQLite,
+		TablePrefix:                  "kp_",
+		AuditDBDialect:               sqlstore.DialectSQLite,
+		AuditDBDSN:                   auditDBPath,
+		AutoMigrate:                  true,
+		AllowUnauthenticatedWebhooks: true,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -8,7 +8,7 @@ import (
 )
 
 func ExampleNewHub() {
-	hub, err := sdk.NewHub(sdk.Config{AutoMigrate: true})
+	hub, err := sdk.NewHub(sdk.Config{AllowUnauthenticatedMutations: true, AutoMigrate: true})
 	if err != nil {
 		panic(err)
 	}

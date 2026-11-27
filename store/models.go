@@ -50,6 +50,7 @@ type PaymentIntent struct {
 	FailureReason      string         `json:"failure_reason,omitempty"`
 	PaidAt             *time.Time     `json:"paid_at,omitempty"`
 	RefundedAt         *time.Time     `json:"refunded_at,omitempty"`
+	ReversedCents      int64          `json:"reversed_cents,omitempty"` // cumulative partial reversals/refunds
 	CreatedAt          time.Time      `json:"created_at"`
 	UpdatedAt          time.Time      `json:"updated_at"`
 	Metadata           map[string]any `json:"metadata,omitempty"`

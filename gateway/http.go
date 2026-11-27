@@ -21,7 +21,12 @@ const maxErrorBodyBytes = 4 << 10 // 4 KiB
 // negotiated version. It does not depend on CGO or on any platform-specific
 // certificate store configuration.
 func newHTTPClient(timeout time.Duration) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	}
+	// Applications commonly replace http.DefaultTransport with an instrumented
+	// RoundTripper; never panic just because it is no longer *http.Transport.
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	} else if transport.TLSClientConfig.MinVersion < tls.VersionTLS12 {

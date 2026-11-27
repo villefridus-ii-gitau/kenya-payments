@@ -17,7 +17,7 @@ import (
 )
 
 func TestRequestBodyLimit(t *testing.T) {
-	hub, err := payments.New(payments.Config{AutoMigrate: true})
+	hub, err := payments.New(payments.Config{AllowUnauthenticatedMutations: true, AutoMigrate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestRequestBodyLimit(t *testing.T) {
 }
 
 func TestSecurityHeadersAndMiddleware(t *testing.T) {
-	hub, err := payments.New(payments.Config{AutoMigrate: true})
+	hub, err := payments.New(payments.Config{AllowUnauthenticatedMutations: true, AutoMigrate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestSecurityHeadersAndMiddleware(t *testing.T) {
 }
 
 func TestCardWebhookFailsClosedWhenUnconfigured(t *testing.T) {
-	hub, err := payments.New(payments.Config{AutoMigrate: true})
+	hub, err := payments.New(payments.Config{AllowUnauthenticatedMutations: true, AutoMigrate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestCardWebhookFailsClosedWhenUnconfigured(t *testing.T) {
 func TestMpesaWebhookAuthentication(t *testing.T) {
 	ctx := context.Background()
 	const secret = "mpesa_webhook_secret"
-	hub, err := payments.New(payments.Config{AutoMigrate: true, MpesaWebhookSecret: secret})
+	hub, err := payments.New(payments.Config{AllowUnauthenticatedMutations: true, AutoMigrate: true, MpesaWebhookSecret: secret})
 	if err != nil {
 		t.Fatal(err)
 	}

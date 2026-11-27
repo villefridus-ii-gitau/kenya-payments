@@ -36,7 +36,11 @@ func (s *Server) registerRailRoutes() {
 func (s *Server) authorizedMpesa(w http.ResponseWriter, r *http.Request, raw []byte) bool {
 	secret := s.Hub.MpesaWebhookSecret
 	if secret == "" {
-		return true
+		if s.Hub.AllowUnauthenticatedWebhooks {
+			return true // explicit local-development opt-out only
+		}
+		writeError(w, http.StatusServiceUnavailable, "M-Pesa webhook secret is not configured; webhooks are disabled")
+		return false
 	}
 	if sig := r.Header.Get("X-KP-Webhook-Signature"); sig != "" {
 		if !gateway.VerifyCardWebhookSignature(secret, raw, sig) {
@@ -53,6 +57,9 @@ func (s *Server) authorizedMpesa(w http.ResponseWriter, r *http.Request, raw []b
 }
 
 func railStatus(err error) int {
+	if status := providerStatus(err); status != 0 {
+		return status
+	}
 	if errors.Is(err, money.ErrInvalidAmount) || errors.Is(err, money.ErrInvalidKenyanPhone) {
 		return http.StatusUnprocessableEntity
 	}
@@ -65,6 +72,9 @@ func railStatus(err error) int {
 func (s *Server) handleMpesaSTKQuery(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.authorizedWrite(w, r) {
 		return
 	}
 	var body struct {
@@ -87,6 +97,9 @@ func (s *Server) handleMpesaC2BRegister(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	if !s.authorizedWrite(w, r) {
+		return
+	}
 	var req gateway.C2BRegisterRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
@@ -102,6 +115,9 @@ func (s *Server) handleMpesaC2BRegister(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleMpesaC2BSimulate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.authorizedWrite(w, r) {
 		return
 	}
 	var req gateway.C2BSimulateRequest
@@ -121,6 +137,9 @@ func (s *Server) handleMpesaB2B(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	if !s.authorizedWrite(w, r) {
+		return
+	}
 	var req gateway.B2BRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
@@ -136,6 +155,9 @@ func (s *Server) handleMpesaB2B(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMpesaReversal(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.authorizedWrite(w, r) {
 		return
 	}
 	var req gateway.ReversalRequest
@@ -155,6 +177,9 @@ func (s *Server) handleMpesaStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	if !s.authorizedWrite(w, r) {
+		return
+	}
 	var req gateway.TransactionStatusRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
@@ -172,6 +197,9 @@ func (s *Server) handleMpesaBalance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	if !s.authorizedWrite(w, r) {
+		return
+	}
 	var req gateway.AccountBalanceRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
@@ -187,6 +215,9 @@ func (s *Server) handleMpesaBalance(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAirtelSTK(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.authorizedWrite(w, r) {
 		return
 	}
 	var req engine.STKPushRequest
@@ -207,6 +238,9 @@ func (s *Server) handleAirtelPayout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	if !s.authorizedWrite(w, r) {
+		return
+	}
 	var req gateway.AirtelPayoutRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
@@ -224,6 +258,9 @@ func (s *Server) handleAirtelRefund(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	if !s.authorizedWrite(w, r) {
+		return
+	}
 	var req gateway.AirtelRefundRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
@@ -239,6 +276,9 @@ func (s *Server) handleAirtelRefund(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAirtelStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.authorizedWrite(w, r) {
 		return
 	}
 	var body struct {
@@ -260,6 +300,9 @@ func (s *Server) handleAirtelStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAirtelBalance(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.authorizedWrite(w, r) {
 		return
 	}
 	var body struct {
@@ -296,6 +339,11 @@ func (s *Server) handleMpesaReversalWebhook(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleAirtelWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
 	raw, ok := s.readWebhookBody(w, r)
 	if !ok {
 		return

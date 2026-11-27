@@ -29,6 +29,12 @@ type RouteSpec = routes.RouteSpec
 type TrialBalance = ledger.TrialBalance
 type MountOptions = api.MountOptions
 type VerifyReport = verify.VerificationReport
+type VerificationReport = verify.VerificationReport
+type PaymentIntent = store.PaymentIntent
+type PaymentRail = store.PaymentRail
+type PaymentStatus = store.PaymentStatus
+type Filter = store.Filter
+type ServerOptions = api.ServerOptions
 
 // Extended M-Pesa and Airtel types are available from the same facade.
 type (
@@ -47,15 +53,18 @@ type (
 )
 
 const (
-	DialectPostgres = sqlstore.DialectPostgres
-	DialectMySQL    = sqlstore.DialectMySQL
-	DialectSQLite   = sqlstore.DialectSQLite
+	DialectPostgres  = sqlstore.DialectPostgres
+	DialectMySQL     = sqlstore.DialectMySQL
+	DialectSQLite    = sqlstore.DialectSQLite
+	DialectSQLServer = sqlstore.DialectSQLServer
+	DialectOracle    = sqlstore.DialectOracle
 )
 
 var (
 	ErrInvalidAmount      = money.ErrInvalidAmount
 	ErrInvalidKenyanPhone = money.ErrInvalidKenyanPhone
 	ErrUnbalancedJournal  = ledger.ErrUnbalancedJournal
+	ErrNotFound           = store.ErrNotFound
 )
 
 func NewHub(cfg Config) (*Hub, error) { return payments.New(cfg) }

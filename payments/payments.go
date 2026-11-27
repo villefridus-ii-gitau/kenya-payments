@@ -6,6 +6,8 @@ package payments
 import (
 	"context"
 	stdsql "database/sql"
+	"fmt"
+	"reflect"
 
 	"github.com/kenya-payments/kenya-payments/audit"
 	"github.com/kenya-payments/kenya-payments/engine"
@@ -53,6 +55,18 @@ type Config struct {
 	// either X-KP-Webhook-Token (shared secret) or X-KP-Webhook-Signature
 	// (HMAC-SHA256/SHA512 hex, optionally sha256=/sha512= prefixed).
 	MpesaWebhookSecret string
+	// APIAuthToken, when set, is required as `Authorization: Bearer <token>`
+	// on all mutating HTTP endpoints (payments, payouts, invoices, refunds,
+	// reconciliation and verify/run).
+	APIAuthToken string
+	// AllowUnauthenticatedMutations opts out of API authentication. It exists
+	// only for zero-config development (kp.NewMemoryClient); never enable it
+	// on an Internet-facing deployment.
+	AllowUnauthenticatedMutations bool
+	// AllowUnauthenticatedWebhooks opts out of M-Pesa webhook authentication.
+	// It exists only for zero-config development (kp.NewMemoryClient); never
+	// enable it on an Internet-facing deployment.
+	AllowUnauthenticatedWebhooks bool
 	// AirtelWebhookSecret verifies Airtel callback HMACs. When empty the
 	// Airtel callback endpoint is disabled (fail closed).
 	AirtelWebhookSecret string
@@ -67,16 +81,63 @@ type PaymentHub struct {
 	// CardSecret verifies card gateway webhook HMACs. Empty disables the
 	// endpoint (fail closed) rather than accepting unsigned deliveries.
 	CardSecret string
-	// MpesaWebhookSecret optionally authenticates M-Pesa STK webhooks.
-	MpesaWebhookSecret string
+	// APIAuthToken guards mutating HTTP endpoints. Empty means they are
+	// disabled unless AllowUnauthenticatedMutations was set.
+	APIAuthToken                  string
+	AllowUnauthenticatedMutations bool
+	// MpesaWebhookSecret authenticates every M-Pesa webhook. Empty means the
+	// endpoints are disabled unless AllowUnauthenticatedWebhooks was set.
+	MpesaWebhookSecret           string
+	AllowUnauthenticatedWebhooks bool
 	// AirtelWebhookSecret authenticates Airtel callbacks.
 	AirtelWebhookSecret string
 	// Airtel exposes the configured Airtel adapter for direct advanced use.
 	Airtel *gateway.AirtelMoney
 }
 
+// validateGatewayConfigs fails at hub construction for misconfigured adapters
+// instead of defaulting to a sandbox or failing on the first network call.
+func validateGatewayConfigs(cfg Config) error {
+	if cfg.Mpesa != nil {
+		if err := cfg.Mpesa.Validate(); err != nil {
+			return fmt.Errorf("invalid M-Pesa config: %w", err)
+		}
+	}
+	if cfg.Airtel != nil {
+		if err := cfg.Airtel.Validate(); err != nil {
+			return fmt.Errorf("invalid Airtel config: %w", err)
+		}
+	}
+	// A webhook-only Card config (just WebhookSecret) is valid; any actual
+	// gateway credentials require an endpoint.
+	if cfg.Card != nil && (cfg.Card.Endpoint != "" || cfg.Card.SecretKey != "") {
+		if err := cfg.Card.Validate(); err != nil {
+			return fmt.Errorf("invalid card config: %w", err)
+		}
+	}
+	return nil
+}
+
+// isNil treats a typed-nil interface (for example (*MockGateway)(nil)) as
+// absent. Such values otherwise survive `== nil` checks and panic on first use.
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func New(cfg Config) (*PaymentHub, error) {
 	st := cfg.Store
+	if isNil(st) {
+		st = nil
+	}
 	if st == nil {
 		switch {
 		case cfg.SharedSQLDB != nil:
@@ -120,15 +181,58 @@ func New(cfg Config) (*PaymentHub, error) {
 		}
 	}
 
+	if err := validateGatewayConfigs(cfg); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+
 	mock := gateway.NewMockGateway()
-	stk := cfg.STKProvider
-	b2c := cfg.B2CProvider
-	card := cfg.CardProvider
+	if isNil(cfg.STKProvider) {
+		cfg.STKProvider = nil
+	}
+	if isNil(cfg.B2CProvider) {
+		cfg.B2CProvider = nil
+	}
+	if isNil(cfg.CardProvider) {
+		cfg.CardProvider = nil
+	}
+	stk, b2c, card := cfg.STKProvider, cfg.B2CProvider, cfg.CardProvider
 	caps := engine.Capabilities{
 		STKQuery: cfg.STKQueryProvider, C2B: cfg.C2BProvider, B2B: cfg.B2BProvider,
 		Reversal: cfg.ReversalProvider, Status: cfg.StatusProvider, Balance: cfg.BalanceProvider,
 		Airtel: cfg.AirtelProvider, Disbursement: cfg.DisbursementProvider,
 		Refund: cfg.RefundProvider, AirtelTx: cfg.AirtelTxProvider,
+	}
+	// A typed-nil capability must fall back to the mock, not panic later.
+	if isNil(caps.STKQuery) {
+		caps.STKQuery = nil
+	}
+	if isNil(caps.C2B) {
+		caps.C2B = nil
+	}
+	if isNil(caps.B2B) {
+		caps.B2B = nil
+	}
+	if isNil(caps.Reversal) {
+		caps.Reversal = nil
+	}
+	if isNil(caps.Status) {
+		caps.Status = nil
+	}
+	if isNil(caps.Balance) {
+		caps.Balance = nil
+	}
+	if isNil(caps.Airtel) {
+		caps.Airtel = nil
+	}
+	if isNil(caps.Disbursement) {
+		caps.Disbursement = nil
+	}
+	if isNil(caps.Refund) {
+		caps.Refund = nil
+	}
+	if isNil(caps.AirtelTx) {
+		caps.AirtelTx = nil
 	}
 	var airtel *gateway.AirtelMoney
 	airtelSecret := cfg.AirtelWebhookSecret
@@ -203,11 +307,16 @@ func New(cfg Config) (*PaymentHub, error) {
 	return &PaymentHub{
 		Store: st, Audit: aud, Ledger: led, Reconcile: rec, Engine: eng,
 		CardSecret: cardSecret, MpesaWebhookSecret: cfg.MpesaWebhookSecret,
-		AirtelWebhookSecret: airtelSecret, Airtel: airtel,
+		APIAuthToken: cfg.APIAuthToken, AllowUnauthenticatedMutations: cfg.AllowUnauthenticatedMutations,
+		AllowUnauthenticatedWebhooks: cfg.AllowUnauthenticatedWebhooks,
+		AirtelWebhookSecret:          airtelSecret, Airtel: airtel,
 	}, nil
 }
 
 func (h *PaymentHub) Close() error {
+	if h == nil {
+		return nil
+	}
 	if h.Store != nil {
 		return h.Store.Close()
 	}

@@ -29,9 +29,10 @@ func doJSON(t *testing.T, h http.Handler, method, target string, payload any) (i
 }
 
 func TestAPIMountRefundCardHMACAndVerify(t *testing.T) {
-	hub, err := payments.New(payments.Config{
-		AutoMigrate: true,
-		Card:        &gateway.CardConfig{WebhookSecret: "card_sec"},
+	hub, err := payments.New(payments.Config{AllowUnauthenticatedMutations: true,
+		AutoMigrate:                  true,
+		AllowUnauthenticatedWebhooks: true,
+		Card:                         &gateway.CardConfig{WebhookSecret: "card_sec"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +74,9 @@ func TestAPIMountRefundCardHMACAndVerify(t *testing.T) {
 	mux.ServeHTTP(goodRec, goodReq)
 	if goodRec.Code != 200 {
 		t.Fatalf("expected 200 on valid HMAC, got %d", goodRec.Code)
+	}
+	if !strings.Contains(goodRec.Body.String(), `"processed":false`) {
+		t.Fatalf("card ack must not imply settlement: %s", goodRec.Body.String())
 	}
 
 	// Verify runner via HTTP endpoint

@@ -1,0 +1,409 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/kenya-payments/kenya-payments/audit"
+	"github.com/kenya-payments/kenya-payments/gateway"
+	"github.com/kenya-payments/kenya-payments/money"
+	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/kenya-payments/kenya-payments/store/nosql"
+)
+
+func TestEngineRejectsMisusedRequests(t *testing.T) {
+	ctx := context.Background()
+	e := New(nil, nil, nil, nil, nil, nil)
+	base := STKPushRequest{
+		TenantID: "tenant", OrderReference: "ORD-1", Phone: "0712345678", AmountCents: 100000,
+	}
+	cases := []struct {
+		name string
+		mut  func(*STKPushRequest)
+	}{
+		{"blank tenant", func(r *STKPushRequest) { r.TenantID = "  " }},
+		{"blank order", func(r *STKPushRequest) { r.OrderReference = " " }},
+		{"bad phone", func(r *STKPushRequest) { r.Phone = "not-a-phone" }},
+		{"negative fee", func(r *STKPushRequest) { r.PlatformFeeBps = -5 }},
+		{"fee over 100%", func(r *STKPushRequest) { r.PlatformFeeBps = 50000 }},
+		{"unknown rail", func(r *STKPushRequest) { r.Rail = store.PaymentRail("nonsense") }},
+		{"unsupported bank rail", func(r *STKPushRequest) { r.Rail = store.RailBank }},
+	}
+	for _, tc := range cases {
+		req := base
+		tc.mut(&req)
+		if _, err := e.InitiateSTKPush(ctx, req); err == nil {
+			t.Errorf("%s: expected an error", tc.name)
+		}
+	}
+
+	// Aliases and case variants of known rails must work, not silently route
+	// to M-Pesa.
+	for _, rail := range []store.PaymentRail{"", "mpesa_stk", "MPESA_STK", "mpesa-stk", "Mpesa"} {
+		req := base
+		req.OrderReference = "ORD-" + string(rail)
+		req.Rail = rail
+		pi, err := e.InitiateSTKPush(ctx, req)
+		if err != nil || pi.Rail != store.RailMpesaSTK {
+			t.Errorf("rail %q: %+v err=%v", rail, pi, err)
+		}
+	}
+	if _, err := e.CreateInvoice(ctx, CreateInvoiceRequest{
+		TenantID: "tenant", CustomerID: "C1",
+		Lines: []store.InvoiceLine{{Description: "bad", Quantity: 1, UnitPriceCents: -100}},
+	}); err == nil {
+		t.Error("negative invoice lines must be rejected")
+	}
+	if _, err := e.CreateInvoice(ctx, CreateInvoiceRequest{
+		TenantID: "tenant", CustomerID: "C1",
+		Lines: []store.InvoiceLine{{Description: "bad", Quantity: -5, UnitPriceCents: 10000}},
+	}); err == nil {
+		t.Error("negative invoice quantity must be rejected")
+	}
+	if _, err := e.CreateInvoice(ctx, CreateInvoiceRequest{
+		TenantID: "tenant", CustomerID: "C1", DueInDays: -1,
+		Lines: []store.InvoiceLine{{Description: "care", Quantity: 1, UnitPriceCents: 10000}},
+	}); err == nil {
+		t.Error("negative due_in_days must be rejected")
+	}
+	if err := e.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLateCallbackCannotResettleRefundedPayment(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	e := New(st, nil, nil, nil, nil, nil)
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-LATE", Phone: "0712345678", AmountCents: 100000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callback := func(receipt string) []byte {
+		raw, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+			"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
+			"CallbackMetadata": map[string]any{"Item": []map[string]any{
+				{"Name": "MpesaReceiptNumber", "Value": receipt},
+			}},
+		}}})
+		return raw
+	}
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, callback("RCPT-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RefundPayment(ctx, "t", pi.ID, "customer request"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, callback("RCPT-2")); err == nil {
+		t.Fatal("late callback must not settle an already refunded payment")
+	}
+	got, err := e.store.GetPayment(ctx, "t", pi.ID)
+	if err != nil || got.Status != store.StatusRefunded {
+		t.Fatalf("payment state changed after refund: %+v err=%v", got, err)
+	}
+	journals, err := e.store.ListJournals(ctx, store.Filter{TenantID: "t"})
+	if err != nil || len(journals) != 2 {
+		t.Fatalf("expected 2 journals (settlement + refund), got %d err=%v", len(journals), err)
+	}
+}
+
+func TestFractionalAmountsCannotDriftBetweenProviderAndLedger(t *testing.T) {
+	ctx := context.Background()
+	e := New(nil, nil, nil, nil, nil, nil)
+
+	if _, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-F", Phone: "0712345678", AmountCents: 150050,
+	}); !errors.Is(err, money.ErrNonWholeShilling) {
+		t.Fatalf("fractional STK amount must be rejected, got %v", err)
+	}
+	if _, err := e.InitiateB2CPayout(ctx, PayoutRequest{
+		TenantID: "t", RecipientID: "CG-1", Phone: "0712345678", AmountCents: 150050,
+	}); !errors.Is(err, money.ErrNonWholeShilling) {
+		t.Fatalf("fractional B2C amount must be rejected, got %v", err)
+	}
+	if _, err := e.SimulateC2B(ctx, gateway.C2BSimulateRequest{
+		TenantID: "t", MSISDN: "0712345678", AmountCents: 150050,
+	}); !errors.Is(err, money.ErrNonWholeShilling) {
+		t.Fatalf("fractional C2B simulation must be rejected, got %v", err)
+	}
+	if _, err := e.InitiateB2B(ctx, gateway.B2BRequest{
+		TenantID: "t", RecipientShortCode: "600000", AmountCents: 150050,
+	}); !errors.Is(err, money.ErrNonWholeShilling) {
+		t.Fatalf("fractional B2B amount must be rejected, got %v", err)
+	}
+	if _, err := e.InitiateAirtelPayout(ctx, gateway.AirtelPayoutRequest{
+		TenantID: "t", RecipientID: "CG-1", MSISDN: "0712345678", AmountCents: 150050,
+	}); !errors.Is(err, money.ErrNonWholeShilling) {
+		t.Fatalf("fractional Airtel amount must be rejected, got %v", err)
+	}
+}
+
+func TestCallbackAmountMismatchDoesNotSettle(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	e := New(st, nil, nil, nil, nil, nil)
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-AMT", Phone: "0712345678", AmountCents: 150000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+		"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{
+			{"Name": "Amount", "Value": 1500.50},
+			{"Name": "MpesaReceiptNumber", "Value": "RCPT-AMT"},
+		}},
+	}}})
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, raw); !errors.Is(err, money.ErrAmountMismatch) {
+		t.Fatalf("mismatched callback must be rejected, got %v", err)
+	}
+	got, err := st.GetPayment(ctx, "t", pi.ID)
+	if err != nil || got.Status != store.StatusFailed {
+		t.Fatalf("payment should be failed after mismatch: %+v err=%v", got, err)
+	}
+	journals, err := st.ListJournals(ctx, store.Filter{TenantID: "t"})
+	if err != nil || len(journals) != 0 {
+		t.Fatalf("mismatched callback must not post a journal: %d err=%v", len(journals), err)
+	}
+}
+
+type failingWritesStore struct {
+	store.Store
+	failInvoice bool
+	failAudit   bool
+}
+
+func (s *failingWritesStore) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
+	if s.failInvoice {
+		return errors.New("invoice write failed")
+	}
+	return s.Store.SaveInvoice(ctx, inv)
+}
+
+func (s *failingWritesStore) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if s.failAudit {
+		return errors.New("audit write failed")
+	}
+	return s.Store.AppendAudit(ctx, entry)
+}
+
+func TestAccessorsFailClosedWithoutServices(t *testing.T) {
+	e := &Engine{}
+	if _, err := e.GetLedgerTrialBalance(context.Background(), "t"); err == nil {
+		t.Error("nil ledger must return an error")
+	}
+	if _, err := e.GetAuditVerifier(context.Background(), "t"); err == nil {
+		t.Error("nil audit logger must return an error")
+	}
+}
+
+func TestTypedNilDependenciesFallBackToMocks(t *testing.T) {
+	ctx := context.Background()
+	e := New((*nosql.Store)(nil), nil, nil, (*gateway.MockGateway)(nil), nil, nil)
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-TYPED-NIL", Phone: "0712345678", AmountCents: 100000,
+	})
+	if err != nil || pi == nil {
+		t.Fatalf("typed-nil dependencies must default safely: %+v err=%v", pi, err)
+	}
+}
+
+func TestPartialReversalBooksOnlyRequestedAmount(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	e := New(st, nil, nil, nil, nil, nil)
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-PARTIAL", Phone: "0712345678", AmountCents: 100000, PlatformFeeBps: 500,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+		"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{
+			{"Name": "Amount", "Value": 1000}, {"Name": "MpesaReceiptNumber", "Value": "R-PARTIAL"},
+		}},
+	}}})
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, cb); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := e.ReversePayment(ctx, gateway.ReversalRequest{
+		TenantID: "t", TransactionID: "R-PARTIAL", ReversalType: gateway.ReversalPartial, AmountCents: 50000,
+	})
+	if err != nil || partial.ReversedCents != 50000 || partial.Status != store.StatusSucceeded {
+		t.Fatalf("partial reversal = %+v err=%v", partial, err)
+	}
+	journals, err := st.ListJournals(ctx, store.Filter{TenantID: "t"})
+	if err != nil || len(journals) != 2 {
+		t.Fatalf("expected settlement + partial reversal journals, got %d err=%v", len(journals), err)
+	}
+	if journals[1].TotalDebits != 50000 {
+		t.Fatalf("partial reversal journal = %d cents, want 50000", journals[1].TotalDebits)
+	}
+	if _, err := e.ReversePayment(ctx, gateway.ReversalRequest{
+		TenantID: "t", TransactionID: "R-PARTIAL", AmountCents: 50001,
+	}); !errors.Is(err, money.ErrInvalidAmount) {
+		t.Fatalf("over-reversal must be rejected, got %v", err)
+	}
+	full, err := e.ReversePayment(ctx, gateway.ReversalRequest{
+		TenantID: "t", TransactionID: "R-PARTIAL", ReversalType: gateway.ReversalFull, AmountCents: 0,
+	})
+	if err != nil || full.Status != store.StatusReversed || full.ReversedCents != 100000 {
+		t.Fatalf("final reversal = %+v err=%v", full, err)
+	}
+}
+
+func TestNonFiniteCallbackAmountIsRejected(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	e := New(st, nil, nil, nil, nil, nil)
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-NAN", Phone: "0712345678", AmountCents: 100000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+		"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{
+			{"Name": "Amount", "Value": "NaN"}, {"Name": "MpesaReceiptNumber", "Value": "R-NAN"},
+		}},
+	}}})
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, cb); !errors.Is(err, money.ErrAmountMismatch) {
+		t.Fatalf("NaN callback amount must be rejected, got %v", err)
+	}
+}
+
+type toggleFailStore struct {
+	store.Store
+	fail atomic.Bool
+}
+
+func (s *toggleFailStore) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
+	if s.fail.Load() {
+		return errors.New("transient journal failure")
+	}
+	return s.Store.SaveJournal(ctx, j)
+}
+
+func TestFailedWebhookIsNotPoisonedAsReplay(t *testing.T) {
+	ctx := context.Background()
+	base := nosql.NewMemoryStore()
+	wrapped := &toggleFailStore{Store: base}
+	wrapped.fail.Store(true)
+	e := New(wrapped, nil, nil, nil, nil, nil)
+	cb, _ := json.Marshal(map[string]any{
+		"TransactionType": "CustomerPayBillOnline", "TransID": "C2B-TOGGLE",
+		"TransAmount": "1000.00", "BillRefNumber": "ORD-TOGGLE",
+	})
+	if _, _, err := e.HandleC2BCallback(ctx, "t", cb); err == nil {
+		t.Fatal("expected transient journal failure")
+	}
+	wrapped.fail.Store(false)
+	pi, replayed, err := e.HandleC2BCallback(ctx, "t", cb)
+	if err != nil || replayed || pi == nil || pi.Status != store.StatusSucceeded {
+		t.Fatalf("retry must settle, not replay: %+v replayed=%v err=%v", pi, replayed, err)
+	}
+	journals, err := base.ListJournals(ctx, store.Filter{TenantID: "t"})
+	if err != nil || len(journals) != 1 {
+		t.Fatalf("expected exactly one journal after retry, got %d err=%v", len(journals), err)
+	}
+}
+
+func TestOverpaymentIsRejectedBeforeSettlement(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	e := New(st, nil, nil, nil, nil, nil)
+	inv, err := e.CreateInvoice(ctx, CreateInvoiceRequest{
+		TenantID: "t", CustomerID: "C1",
+		Lines: []store.InvoiceLine{{Description: "care", Quantity: 1, AmountCents: 100000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-OVERPAY", InvoiceID: inv.ID, Phone: "0712345678", AmountCents: 200000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+		"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{{"Name": "Amount", "Value": 2000}, {"Name": "MpesaReceiptNumber", "Value": "R-OVER"}}},
+	}}})
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, cb); !errors.Is(err, money.ErrAmountMismatch) {
+		t.Fatalf("overpayment must be rejected before settlement, got %v", err)
+	}
+	stored, _ := st.GetPayment(ctx, "t", pi.ID)
+	if stored.Status != store.StatusPending {
+		t.Fatalf("overpaid payment must stay pending, got %s", stored.Status)
+	}
+	journals, _ := st.ListJournals(ctx, store.Filter{TenantID: "t"})
+	if len(journals) != 0 {
+		t.Fatalf("overpaid payment must not post a journal, got %d", len(journals))
+	}
+}
+
+func TestPersistenceFailuresArePropagated(t *testing.T) {
+	ctx := context.Background()
+	base := nosql.NewMemoryStore()
+
+	auditFailing := &failingWritesStore{Store: base, failAudit: true}
+	e := New(auditFailing, nil, audit.NewLogger(auditFailing), nil, nil, nil)
+	if _, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-AUDIT", Phone: "0712345678", AmountCents: 100000,
+	}); err == nil {
+		t.Fatal("failed audit append must be reported")
+	}
+
+	// Build a real invoice first, then make only the settlement update fail.
+	good := New(base, nil, nil, nil, nil, nil)
+	inv, err := good.CreateInvoice(ctx, CreateInvoiceRequest{
+		TenantID: "t", CustomerID: "C1",
+		Lines: []store.InvoiceLine{{Description: "care", Quantity: 1, AmountCents: 100000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, err := good.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-INV", InvoiceID: inv.ID, Phone: "0712345678", AmountCents: 100000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoiceFailing := &failingWritesStore{Store: base, failInvoice: true}
+	e2 := New(invoiceFailing, nil, nil, nil, nil, nil)
+	raw, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+		"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{{"Name": "Amount", "Value": 1000}, {"Name": "MpesaReceiptNumber", "Value": "RCPT-INV"}}},
+	}}})
+	if _, _, err := e2.HandleMpesaSTKCallback(ctx, raw); err == nil {
+		t.Fatal("failed invoice update must be reported")
+	}
+	stored, err := base.GetInvoice(ctx, "t", inv.ID)
+	if err != nil || stored.PaidCents != 0 {
+		t.Fatalf("invoice incorrectly updated: %+v err=%v", stored, err)
+	}
+}
+
+func TestEnumTyposAreRejectedBeforeProviderCall(t *testing.T) {
+	ctx := context.Background()
+	e := New(nil, nil, nil, nil, nil, nil)
+	if _, err := e.SimulateC2B(ctx, gateway.C2BSimulateRequest{
+		TenantID: "t", MSISDN: "0712345678", AmountCents: 10000, CommandID: "PayBillTypo",
+	}); err == nil {
+		t.Error("misspelled C2B command must be rejected")
+	}
+	if _, err := e.RegisterC2BURLs(ctx, gateway.C2BRegisterRequest{
+		TenantID: "t", ShortCode: "174379", ConfirmationURL: "https://cb.ke", ResponseType: "Bogus",
+	}); err == nil || !strings.Contains(err.Error(), "response type") {
+		t.Errorf("misspelled response type must be rejected, got %v", err)
+	}
+}

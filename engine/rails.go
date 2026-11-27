@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -18,7 +19,8 @@ import (
 // QuerySTKPush checks an STK prompt and settles the linked payment when the
 // provider reports ResultCode 0, without waiting for the webhook.
 func (e *Engine) QuerySTKPush(ctx context.Context, tenantID, checkoutID string) (*gateway.STKQueryResponse, error) {
-	if tenantID == "" || strings.TrimSpace(checkoutID) == "" {
+	tenantID, checkoutID = strings.TrimSpace(tenantID), strings.TrimSpace(checkoutID)
+	if tenantID == "" || checkoutID == "" {
 		return nil, fmt.Errorf("tenant_id and checkout_request_id are required")
 	}
 	res, err := e.caps.STKQuery.QuerySTKPush(ctx, checkoutID)
@@ -26,42 +28,85 @@ func (e *Engine) QuerySTKPush(ctx context.Context, tenantID, checkoutID string) 
 		return nil, err
 	}
 	if res.Settled {
-		if pi, err := e.store.GetPaymentByCheckoutRequestID(ctx, checkoutID); err == nil && pi.Status != store.StatusSucceeded {
-			if err := e.settlePayment(ctx, pi, pi.ExternalRef); err != nil {
-				return nil, err
+		e.mu.Lock()
+		pi, err := e.store.GetPaymentByCheckoutRequestID(ctx, checkoutID)
+		if errors.Is(err, store.ErrNotFound) {
+			// The provider may answer a query for a prompt we never stored;
+			// report the provider result rather than failing the request.
+			err, pi = nil, nil
+		}
+		if err == nil && pi != nil {
+			// A checkout ID belongs to exactly one tenant; never settle
+			// somebody else's payment on behalf of the caller.
+			if pi.TenantID != tenantID {
+				e.mu.Unlock()
+				return nil, store.ErrNotFound
+			}
+			if pi.Status == store.StatusPending || pi.Status == store.StatusCreated {
+				err = e.settlePayment(ctx, pi, firstNonBlank(pi.ExternalRef, checkoutID))
 			}
 		}
+		e.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 	}
-	e.log(ctx, tenantID, "mpesa.stk.queried", "payment", checkoutID, map[string]any{"result_code": res.ResultCode})
+	if err := e.log(ctx, tenantID, "mpesa.stk.queried", "payment", checkoutID, map[string]any{"result_code": res.ResultCode}); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
 // RegisterC2BURLs registers Daraja C2B confirmation/validation callbacks.
 func (e *Engine) RegisterC2BURLs(ctx context.Context, req gateway.C2BRegisterRequest) (*gateway.C2BRegisterResponse, error) {
+	req.TenantID = strings.TrimSpace(req.TenantID)
 	if req.TenantID == "" {
 		return nil, fmt.Errorf("tenant_id is required")
+	}
+	if req.ResponseType == "" {
+		req.ResponseType = gateway.ResponseTypeCompleted
+	}
+	if strings.EqualFold(req.ResponseType, gateway.ResponseTypeCompleted) || strings.EqualFold(req.ResponseType, "Complete") {
+		req.ResponseType = gateway.ResponseTypeCompleted
+	} else if strings.EqualFold(req.ResponseType, gateway.ResponseTypeCancelled) || strings.EqualFold(req.ResponseType, "Cancel") {
+		req.ResponseType = gateway.ResponseTypeCancelled
+	} else {
+		return nil, fmt.Errorf("invalid C2B response type %q (expected %q or %q)", req.ResponseType, gateway.ResponseTypeCompleted, gateway.ResponseTypeCancelled)
 	}
 	res, err := e.caps.C2B.RegisterC2BURLs(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "mpesa.c2b.registered", "webhook", res.OriginatorConversationID, map[string]any{"response_code": res.ResponseCode})
+	if err := e.log(ctx, req.TenantID, "mpesa.c2b.registered", "webhook", res.OriginatorConversationID, map[string]any{"response_code": res.ResponseCode}); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
 // SimulateC2B injects a sandbox C2B transaction.
 func (e *Engine) SimulateC2B(ctx context.Context, req gateway.C2BSimulateRequest) (*gateway.C2BSimulateResponse, error) {
+	req.TenantID = strings.TrimSpace(req.TenantID)
 	if req.TenantID == "" {
 		return nil, fmt.Errorf("tenant_id is required")
 	}
 	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
 		return nil, err
 	}
+	if err := validateWholeShillings(req.AmountCents); err != nil {
+		return nil, err
+	}
+	cmd, err := validateCommandID(req.CommandID)
+	if err != nil {
+		return nil, err
+	}
+	req.CommandID = cmd
 	res, err := e.caps.C2B.SimulateC2B(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "mpesa.c2b.simulated", "payment", res.ConversationID, map[string]any{"amount_cents": req.AmountCents})
+	if err := e.log(ctx, req.TenantID, "mpesa.c2b.simulated", "payment", res.ConversationID, map[string]any{"amount_cents": req.AmountCents}); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -82,8 +127,17 @@ func (e *Engine) HandleC2BCallback(ctx context.Context, tenantID string, raw []b
 		pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, cb.BillRefNumber)
 		return pi, true, err
 	}
+	if err := money.ValidateMpesaAmount(cb.AmountCents); err != nil {
+		return nil, false, fmt.Errorf("invalid C2B callback amount: %w", err)
+	}
 	pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, cb.BillRefNumber)
-	if err != nil || pi == nil {
+	if err != nil {
+		return nil, false, err
+	}
+	if pi != nil && pi.AmountCents != cb.AmountCents {
+		return nil, false, fmt.Errorf("%w: callback %d cents, stored %d cents", money.ErrAmountMismatch, cb.AmountCents, pi.AmountCents)
+	}
+	if pi == nil {
 		payID, err := randID("pay")
 		if err != nil {
 			return nil, false, err
@@ -100,14 +154,10 @@ func (e *Engine) HandleC2BCallback(ctx context.Context, tenantID string, raw []b
 			return nil, false, err
 		}
 	}
-	whID, err := randID("wh")
-	if err != nil {
+	if err := e.settlePayment(ctx, pi, cb.TransactionID); err != nil {
 		return nil, false, err
 	}
-	_ = e.store.SaveWebhookEvent(ctx, &store.WebhookRecord{
-		ID: whID, TenantID: pi.TenantID, Provider: "mpesa_c2b", EventKey: eventKey, ReceivedAt: time.Now().UTC(),
-	})
-	if err := e.settlePayment(ctx, pi, cb.TransactionID); err != nil {
+	if err := e.saveWebhookEvent(ctx, pi.TenantID, "mpesa_c2b", eventKey); err != nil {
 		return nil, false, err
 	}
 	return pi, false, nil
@@ -139,13 +189,6 @@ func (e *Engine) HandleB2CResult(ctx context.Context, tenantID string, raw []byt
 			break
 		}
 	}
-	whID, err := randID("wh")
-	if err != nil {
-		return nil, false, err
-	}
-	_ = e.store.SaveWebhookEvent(ctx, &store.WebhookRecord{
-		ID: whID, TenantID: tenantID, Provider: "mpesa_b2c_result", EventKey: eventKey, ReceivedAt: time.Now().UTC(),
-	})
 	if found == nil {
 		return nil, false, store.ErrNotFound
 	}
@@ -154,11 +197,19 @@ func (e *Engine) HandleB2CResult(ctx context.Context, tenantID string, raw []byt
 		found.Status, found.ExternalRef, found.CompletedAt = store.StatusSucceeded, result.TransactionID, &now
 	} else {
 		found.Status, found.Reason = store.StatusFailed, result.ResultDesc
+		found.CompletedAt = nil
 	}
 	if err := e.store.SavePayout(ctx, found); err != nil {
 		return nil, false, err
 	}
-	e.log(ctx, tenantID, "payout.b2c.result", "payout", found.ID, map[string]any{"result_code": result.ResultCode})
+	// Record the event only after the payout transition is durable: an early
+	// record would make the retry look like a replay and strand the payout.
+	if err := e.saveWebhookEvent(ctx, tenantID, "mpesa_b2c_result", eventKey); err != nil {
+		return nil, false, err
+	}
+	if err := e.log(ctx, tenantID, "payout.b2c.result", "payout", found.ID, map[string]any{"result_code": result.ResultCode}); err != nil {
+		return nil, false, err
+	}
 	return found, false, nil
 }
 
@@ -181,17 +232,16 @@ func (e *Engine) HandleReversalResult(ctx context.Context, tenantID string, raw 
 	if err != nil || pi == nil {
 		return nil, false, store.ErrNotFound
 	}
-	whID, err := randID("wh")
-	if err != nil {
-		return nil, false, err
-	}
-	_ = e.store.SaveWebhookEvent(ctx, &store.WebhookRecord{
-		ID: whID, TenantID: tenantID, Provider: "mpesa_reversal", EventKey: eventKey, ReceivedAt: time.Now().UTC(),
-	})
 	if !result.Succeeded() || pi.Status == store.StatusReversed {
+		if err := e.saveWebhookEvent(ctx, tenantID, "mpesa_reversal", eventKey); err != nil {
+			return nil, false, err
+		}
 		return pi, false, nil
 	}
-	if err := e.reversePayment(ctx, pi, "Daraja reversal result"); err != nil {
+	if err := e.reversePayment(ctx, pi, pi.AmountCents-pi.ReversedCents, "Daraja reversal result"); err != nil {
+		return nil, false, err
+	}
+	if err := e.saveWebhookEvent(ctx, tenantID, "mpesa_reversal", eventKey); err != nil {
 		return nil, false, err
 	}
 	return pi, false, nil
@@ -199,9 +249,15 @@ func (e *Engine) HandleReversalResult(ctx context.Context, tenantID string, raw 
 
 // ReversePayment initiates and books a full or partial M-Pesa reversal.
 func (e *Engine) ReversePayment(ctx context.Context, req gateway.ReversalRequest) (*store.PaymentIntent, error) {
-	if req.TenantID == "" || strings.TrimSpace(req.TransactionID) == "" {
+	req.TenantID, req.TransactionID = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.TransactionID)
+	if req.TenantID == "" || req.TransactionID == "" {
 		return nil, fmt.Errorf("tenant_id and transaction_id are required")
 	}
+	revType, err := validateReversalType(req.ReversalType)
+	if err != nil {
+		return nil, err
+	}
+	req.ReversalType = revType
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	pi, err := e.findPaymentByRef(ctx, req.TenantID, req.TransactionID, "")
@@ -214,13 +270,23 @@ func (e *Engine) ReversePayment(ctx context.Context, req gateway.ReversalRequest
 	if pi.Status != store.StatusSucceeded {
 		return nil, fmt.Errorf("only succeeded payments can be reversed (status=%s)", pi.Status)
 	}
+	reversalCents := req.AmountCents
+	if reversalCents == 0 {
+		reversalCents = pi.AmountCents - pi.ReversedCents
+	}
+	if err := validateReversalAmount(reversalCents, pi); err != nil {
+		return nil, err
+	}
+	req.AmountCents = reversalCents
 	if _, err := e.caps.Reversal.Reverse(ctx, req); err != nil {
 		return nil, err
 	}
-	if err := e.reversePayment(ctx, pi, firstNonBlank(req.Remarks, "Reversal")); err != nil {
+	if err := e.reversePayment(ctx, pi, reversalCents, firstNonBlank(req.Remarks, "Reversal")); err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "mpesa.payment.reversed", "payment", pi.ID, map[string]any{"transaction_id": req.TransactionID})
+	if err := e.log(ctx, req.TenantID, "mpesa.payment.reversed", "payment", pi.ID, map[string]any{"transaction_id": req.TransactionID}); err != nil {
+		return nil, err
+	}
 	return pi, nil
 }
 
@@ -230,6 +296,9 @@ func (e *Engine) InitiateB2B(ctx context.Context, req gateway.B2BRequest) (*gate
 		return nil, fmt.Errorf("tenant_id and recipient_short_code are required")
 	}
 	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
+		return nil, err
+	}
+	if err := validateWholeShillings(req.AmountCents); err != nil {
 		return nil, err
 	}
 	if req.OriginatorConversationID == "" {
@@ -243,13 +312,15 @@ func (e *Engine) InitiateB2B(ctx context.Context, req gateway.B2BRequest) (*gate
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.ledger.PostJournal(ctx, req.TenantID, "b2b", req.OriginatorConversationID, "B2B transfer", []store.LedgerLine{
+	if err := e.postJournalIdempotent(ctx, req.TenantID, "b2b", req.OriginatorConversationID, "B2B transfer", []store.LedgerLine{
 		{Account: "mpesa_working_capital", Currency: "KES", DebitCents: req.AmountCents},
 		{Account: "b2b_recipient:" + req.RecipientShortCode, Currency: "KES", CreditCents: req.AmountCents},
 	}); err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "mpesa.b2b.sent", "transfer", req.OriginatorConversationID, map[string]any{"amount_cents": req.AmountCents})
+	if err := e.log(ctx, req.TenantID, "mpesa.b2b.sent", "transfer", req.OriginatorConversationID, map[string]any{"amount_cents": req.AmountCents}); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -262,7 +333,9 @@ func (e *Engine) TransactionStatus(ctx context.Context, req gateway.TransactionS
 	if err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "mpesa.status.queried", "payment", req.TransactionID, map[string]any{"response_code": res.ResponseCode})
+	if err := e.log(ctx, req.TenantID, "mpesa.status.queried", "payment", req.TransactionID, map[string]any{"response_code": res.ResponseCode}); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -275,7 +348,9 @@ func (e *Engine) AccountBalance(ctx context.Context, req gateway.AccountBalanceR
 	if err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "mpesa.balance.queried", "account", "working_capital", map[string]any{"response_code": res.ResponseCode})
+	if err := e.log(ctx, req.TenantID, "mpesa.balance.queried", "account", "working_capital", map[string]any{"response_code": res.ResponseCode}); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -285,18 +360,28 @@ func (e *Engine) AccountBalance(ctx context.Context, req gateway.AccountBalanceR
 
 // InitiateAirtelPayout disburses funds via Airtel Money and books the journal.
 func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPayoutRequest) (*store.Payout, error) {
+	req.TenantID, req.RecipientID = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.RecipientID)
 	if req.TenantID == "" || req.RecipientID == "" {
-		return nil, fmt.Errorf("tenant_id and payout_id/recipient are required")
+		return nil, fmt.Errorf("tenant_id and recipient_id are required")
 	}
 	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
+		return nil, err
+	}
+	if err := validateWholeShillings(req.AmountCents); err != nil {
 		return nil, err
 	}
 	phone, err := money.NormalizeKenyanMSISDN(req.MSISDN)
 	if err != nil {
 		return nil, err
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if req.IdempotencyKey != "" {
-		if ex, err := e.store.GetPayoutByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey); err == nil && ex != nil {
+		ex, err := e.store.GetPayoutByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if ex != nil {
 			return ex, nil
 		}
 	}
@@ -305,29 +390,45 @@ func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPay
 		return nil, err
 	}
 	now := time.Now().UTC()
-	status := store.PaymentStatus(res.Status)
+	status, err := store.NormalizeStatus(res.Status)
+	if err != nil {
+		return nil, err
+	}
 	if status == "" {
 		status = store.StatusSucceeded
 	}
+	payoutID := firstNonBlank(req.PayoutID, res.ReferenceID)
+	if payoutID == "" {
+		payoutID, err = randID("po")
+		if err != nil {
+			return nil, err
+		}
+	}
 	po := &store.Payout{
-		ID: firstNonBlank(req.PayoutID, res.ReferenceID), TenantID: req.TenantID,
+		ID: payoutID, TenantID: req.TenantID,
 		IdempotencyKey: req.IdempotencyKey,
 		RecipientID:    req.RecipientID, RecipientPhone: phone,
 		SourceAccount: firstNonBlank(req.SourceAccount, "airtel_float"),
 		Currency:      "KES", AmountCents: req.AmountCents, Rail: store.RailAirtelMoney,
 		Provider: "airtel_money_ke", ExternalRef: res.TransactionID,
-		Status: status, Reason: req.Remarks, CreatedAt: now, CompletedAt: &now,
+		Status: status, Reason: req.Remarks, CreatedAt: now,
 	}
-	if err := e.store.SavePayout(ctx, po); err != nil {
+	if status == store.StatusSucceeded {
+		po.CompletedAt = &now
+	}
+	po, err = e.savePayoutIdempotent(ctx, req.TenantID, req.IdempotencyKey, po)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := e.ledger.PostJournal(ctx, req.TenantID, "payout", po.ID, "Airtel payout", []store.LedgerLine{
+	if err := e.postJournalIdempotent(ctx, req.TenantID, "payout", po.ID, "Airtel payout", []store.LedgerLine{
 		{Account: po.SourceAccount, Currency: "KES", DebitCents: po.AmountCents},
 		{Account: "airtel_money_float", Currency: "KES", CreditCents: po.AmountCents},
 	}); err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "airtel.payout.sent", "payout", po.ID, map[string]any{"amount_cents": po.AmountCents})
+	if err := e.log(ctx, req.TenantID, "airtel.payout.sent", "payout", po.ID, map[string]any{"amount_cents": po.AmountCents}); err != nil {
+		return nil, err
+	}
 	return po, nil
 }
 
@@ -348,19 +449,31 @@ func (e *Engine) RefundAirtel(ctx context.Context, req gateway.AirtelRefundReque
 	if pi.Status != store.StatusSucceeded {
 		return nil, fmt.Errorf("only succeeded payments can be refunded (status=%s)", pi.Status)
 	}
+	refundCents := req.AmountCents
+	if refundCents == 0 {
+		refundCents = pi.AmountCents - pi.ReversedCents
+	}
+	if err := validateReversalAmount(refundCents, pi); err != nil {
+		return nil, err
+	}
+	req.AmountCents = refundCents
 	if _, err := e.caps.Refund.Refund(ctx, req); err != nil {
 		return nil, err
 	}
-	if err := e.reversePayment(ctx, pi, firstNonBlank(req.Remarks, "Airtel refund")); err != nil {
+	if err := e.reversePayment(ctx, pi, refundCents, firstNonBlank(req.Remarks, "Airtel refund")); err != nil {
 		return nil, err
 	}
-	pi.Status = store.StatusRefunded
 	now := time.Now().UTC()
-	pi.RefundedAt, pi.UpdatedAt = &now, now
+	pi.UpdatedAt = now
+	if pi.ReversedCents >= pi.AmountCents {
+		pi.Status, pi.RefundedAt = store.StatusRefunded, &now
+	}
 	if err := e.store.SavePayment(ctx, pi); err != nil {
 		return nil, err
 	}
-	e.log(ctx, req.TenantID, "airtel.payment.refunded", "payment", pi.ID, map[string]any{"transaction_id": req.OriginalTransactionID})
+	if err := e.log(ctx, req.TenantID, "airtel.payment.refunded", "payment", pi.ID, map[string]any{"transaction_id": req.OriginalTransactionID}); err != nil {
+		return nil, err
+	}
 	return pi, nil
 }
 
@@ -384,23 +497,32 @@ func (e *Engine) HandleAirtelCallback(ctx context.Context, tenantID string, raw 
 	if err != nil || pi == nil {
 		return nil, false, store.ErrNotFound
 	}
-	whID, err := randID("wh")
-	if err != nil {
-		return nil, false, err
-	}
-	_ = e.store.SaveWebhookEvent(ctx, &store.WebhookRecord{
-		ID: whID, TenantID: pi.TenantID, Provider: "airtel", EventKey: eventKey, ReceivedAt: time.Now().UTC(),
-	})
 	if !cb.Succeeded() {
 		pi.Status, pi.FailureReason = store.StatusFailed, firstNonBlank(cb.ResultDesc, cb.Status)
 		pi.UpdatedAt = time.Now().UTC()
 		if err := e.store.SavePayment(ctx, pi); err != nil {
 			return nil, false, err
 		}
-		e.log(ctx, tenantID, "airtel.payment.failed", "payment", pi.ID, map[string]any{"reason": pi.FailureReason})
+		if err := e.log(ctx, tenantID, "airtel.payment.failed", "payment", pi.ID, map[string]any{"reason": pi.FailureReason}); err != nil {
+			return nil, false, err
+		}
+		if err := e.saveWebhookEvent(ctx, pi.TenantID, "airtel", eventKey); err != nil {
+			return nil, false, err
+		}
 		return pi, false, nil
 	}
+	if cb.AmountCents > 0 && cb.AmountCents != pi.AmountCents {
+		pi.Status, pi.FailureReason = store.StatusFailed, fmt.Sprintf("%v: callback %d cents, stored %d cents", money.ErrAmountMismatch, cb.AmountCents, pi.AmountCents)
+		pi.UpdatedAt = time.Now().UTC()
+		if err := e.store.SavePayment(ctx, pi); err != nil {
+			return nil, false, err
+		}
+		return nil, false, fmt.Errorf("%s", pi.FailureReason)
+	}
 	if err := e.settlePayment(ctx, pi, cb.TransactionID); err != nil {
+		return nil, false, err
+	}
+	if err := e.saveWebhookEvent(ctx, pi.TenantID, "airtel", eventKey); err != nil {
 		return nil, false, err
 	}
 	return pi, false, nil
@@ -415,7 +537,9 @@ func (e *Engine) QueryAirtelTransaction(ctx context.Context, tenantID, msisdn, t
 	if err != nil {
 		return nil, err
 	}
-	e.log(ctx, tenantID, "airtel.status.queried", "payment", transactionID, map[string]any{"status": res.Status})
+	if err := e.log(ctx, tenantID, "airtel.status.queried", "payment", transactionID, map[string]any{"status": res.Status}); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -428,7 +552,9 @@ func (e *Engine) QueryAirtelBalance(ctx context.Context, tenantID, msisdn string
 	if err != nil {
 		return nil, err
 	}
-	e.log(ctx, tenantID, "airtel.balance.queried", "account", res.MSISDN, map[string]any{"currency": res.Currency})
+	if err := e.log(ctx, tenantID, "airtel.balance.queried", "account", res.MSISDN, map[string]any{"currency": res.Currency}); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -437,27 +563,50 @@ func (e *Engine) QueryAirtelBalance(ctx context.Context, tenantID, msisdn string
 // ---------------------------------------------------------------------------
 
 func (e *Engine) settlePayment(ctx context.Context, pi *store.PaymentIntent, receipt string) error {
-	if pi.Status == store.StatusSucceeded {
-		return nil
+	if pi == nil {
+		return store.ErrNotFound
+	}
+	switch pi.Status {
+	case store.StatusSucceeded:
+		return nil // replay of an already settled payment
+	case store.StatusCreated, store.StatusPending:
+		// only open payments may be settled
+	default:
+		return fmt.Errorf("cannot settle payment %s in terminal state %s", pi.ID, pi.Status)
+	}
+	if err := e.validateInvoiceCapacity(ctx, pi); err != nil {
+		return err
+	}
+	// Post the ledger and invoice updates before marking the payment
+	// succeeded: a failed side effect must leave the payment retryable.
+	if err := e.postSettlementLedger(ctx, pi); err != nil {
+		return err
+	}
+	if err := e.applyToInvoice(ctx, pi); err != nil {
+		return err
 	}
 	now := time.Now().UTC()
-	pi.Status = store.StatusSucceeded
 	if receipt != "" {
 		pi.ExternalRef = receipt
 	}
 	pi.PaidAt, pi.UpdatedAt = &now, now
+	if err := e.log(ctx, pi.TenantID, "payment.settled", "payment", pi.ID, map[string]any{"receipt": pi.ExternalRef, "amount_cents": pi.AmountCents}); err != nil {
+		return err
+	}
+	pi.Status = store.StatusSucceeded
 	if err := e.store.SavePayment(ctx, pi); err != nil {
 		return err
 	}
-	if err := e.postSettlementLedger(ctx, pi); err != nil {
-		return err
-	}
-	e.applyToInvoice(ctx, pi)
-	e.log(ctx, pi.TenantID, "payment.settled", "payment", pi.ID, map[string]any{"receipt": pi.ExternalRef, "amount_cents": pi.AmountCents})
 	return nil
 }
 
-func (e *Engine) reversePayment(ctx context.Context, pi *store.PaymentIntent, reason string) error {
+func (e *Engine) reversePayment(ctx context.Context, pi *store.PaymentIntent, amount int64, reason string) error {
+	if amount <= 0 || amount > pi.AmountCents-pi.ReversedCents {
+		return fmt.Errorf("%w: reversal amount %d cents exceeds remaining %d cents", money.ErrInvalidAmount, amount, pi.AmountCents-pi.ReversedCents)
+	}
+	if err := validateWholeShillings(amount); err != nil {
+		return err
+	}
 	clearing := "mpesa_clearing"
 	if pi.Rail == store.RailCard {
 		clearing = "card_clearing"
@@ -465,20 +614,26 @@ func (e *Engine) reversePayment(ctx context.Context, pi *store.PaymentIntent, re
 		clearing = "airtel_clearing"
 	}
 	benAcct := firstNonBlank(pi.BeneficiaryAccount, "merchant_revenue")
-	lines := []store.LedgerLine{{Account: clearing, Currency: pi.Currency, CreditCents: pi.AmountCents, Description: "Reversal " + reason}}
-	if pi.PlatformFeeCents > 0 {
-		lines = append(lines, store.LedgerLine{Account: "platform_fee_revenue", Currency: pi.Currency, DebitCents: pi.PlatformFeeCents})
+	// Pro-rate the original fee/beneficiary split to the reversed amount so a
+	// partial reversal leaves a balanced ledger and correct remaining balances.
+	fee := pi.PlatformFeeCents * amount / pi.AmountCents
+	beneficiary := amount - fee
+	lines := []store.LedgerLine{{Account: clearing, Currency: pi.Currency, CreditCents: amount, Description: "Reversal " + reason}}
+	if fee > 0 {
+		lines = append(lines, store.LedgerLine{Account: "platform_fee_revenue", Currency: pi.Currency, DebitCents: fee})
 	}
-	if pi.BeneficiaryCents > 0 {
-		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, DebitCents: pi.BeneficiaryCents})
-	} else {
-		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, DebitCents: pi.AmountCents})
+	if beneficiary > 0 {
+		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, DebitCents: beneficiary})
 	}
-	if _, err := e.ledger.PostJournal(ctx, pi.TenantID, "reversal", pi.ID, "Reversal "+reason, lines); err != nil {
+	if err := e.postJournalIdempotent(ctx, pi.TenantID, "reversal", pi.ID, "Reversal "+reason, lines); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
-	pi.Status, pi.RefundedAt, pi.UpdatedAt = store.StatusReversed, &now, now
+	pi.ReversedCents += amount
+	pi.UpdatedAt = now
+	if pi.ReversedCents >= pi.AmountCents {
+		pi.Status, pi.RefundedAt = store.StatusReversed, &now
+	}
 	return e.store.SavePayment(ctx, pi)
 }
 
@@ -488,11 +643,49 @@ func (e *Engine) findPaymentByRef(ctx context.Context, tenantID, externalRef, al
 		return nil, err
 	}
 	for _, p := range list {
-		if (externalRef != "" && p.ExternalRef == externalRef) || (altRef != "" && (p.OrderReference == altRef || p.CheckoutRequestID == altRef || p.IdempotencyKey == altRef)) {
+		// Only provider-assigned / caller-visible payment identifiers may
+		// match a callback. Idempotency keys are private to the caller and must
+		// never let a webhook settle an unrelated payment.
+		if (externalRef != "" && p.ExternalRef == externalRef) || (altRef != "" && (p.OrderReference == altRef || p.CheckoutRequestID == altRef)) {
 			return p, nil
 		}
 	}
 	return nil, nil
+}
+
+// validateCommandID accepts the canonical Daraja C2B command IDs in any case
+// so a misspelled command is rejected here instead of only by the live gateway.
+func validateCommandID(raw string) (string, error) {
+	if raw == "" || strings.EqualFold(raw, gateway.CommandPayBill) {
+		return gateway.CommandPayBill, nil
+	}
+	if strings.EqualFold(raw, gateway.CommandBuyGoods) {
+		return gateway.CommandBuyGoods, nil
+	}
+	return "", fmt.Errorf("invalid C2B command_id %q (expected %q or %q)", raw, gateway.CommandPayBill, gateway.CommandBuyGoods)
+}
+
+// validateReversalAmount bounds a partial reversal/refund to the unrefunded
+// balance of the payment, so the provider and the ledger never disagree.
+func validateReversalAmount(amount int64, pi *store.PaymentIntent) error {
+	if pi == nil {
+		return store.ErrNotFound
+	}
+	if amount <= 0 || amount > pi.AmountCents-pi.ReversedCents {
+		return fmt.Errorf("%w: reversal/refund %d cents exceeds remaining %d cents", money.ErrInvalidAmount, amount, pi.AmountCents-pi.ReversedCents)
+	}
+	return validateWholeShillings(amount)
+}
+
+// validateReversalType accepts full/partial reversals case-insensitively.
+func validateReversalType(raw string) (string, error) {
+	if raw == "" || strings.EqualFold(raw, gateway.ReversalFull) {
+		return gateway.ReversalFull, nil
+	}
+	if strings.EqualFold(raw, gateway.ReversalPartial) {
+		return gateway.ReversalPartial, nil
+	}
+	return "", fmt.Errorf("invalid reversal_type %q (expected %q or %q)", raw, gateway.ReversalFull, gateway.ReversalPartial)
 }
 
 func firstNonBlank(values ...string) string {

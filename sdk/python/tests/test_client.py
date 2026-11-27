@@ -1,6 +1,8 @@
 import json
 import threading
+import time
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from kenya_payments import (
@@ -9,6 +11,7 @@ from kenya_payments import (
     calculate_kenya_vat,
     cents_to_kes,
     kes_to_cents,
+    normalize_provider,
 )
 
 
@@ -21,6 +24,26 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"balanced": True, "total_debits": 1000, "total_credits": 1000})
         elif p == PREDEFINED_ROUTES["audit.verify"]:
             self._send(200, {"valid": True})
+        elif p == "/large":
+            self.send_response(200)
+            self.send_header("Content-Length", str(9 * 1024 * 1024))
+            self.end_headers()
+            self.wfile.write(b"x" * (9 * 1024 * 1024))
+        elif p == "/html":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html>not json</html>")
+        elif p == "/boom":
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"boom"}')
+        elif p == "/badrequest":
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"bad request"}')
         else:
             self._send(200, {"routes": []})
 
@@ -58,11 +81,110 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
         cls.srv.shutdown()
         cls.srv.server_close()
 
+    def test_http_errors_and_oversized_responses(self):
+        c = KenyaPaymentsClient(self.url)
+        with self.assertRaises(ValueError):
+            c._request("GET", "/large")
+        with self.assertRaises(json.JSONDecodeError):
+            c._request("GET", "/html")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            c._request("GET", "/boom")
+        self.assertEqual(ctx.exception.code, 500)
+        with self.assertRaises(urllib.error.HTTPError) as bad:
+            c._request("GET", "/badrequest")
+        self.assertEqual(bad.exception.code, 400)
+
+    def test_request_timeout(self):
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(0.3)
+                self._send(200, {"status": "ok"})
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except BrokenPipeError:
+                    pass
+
+            def log_message(self, format, *args):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), SlowHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            c = KenyaPaymentsClient(f"http://127.0.0.1:{srv.server_port}", timeout=0.05)
+            with self.assertRaises(OSError):
+                c.health()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_randomized_http_error_matrix(self):
+        cases = []
+        statuses = [200, 400, 401, 500, 503]
+        bodies = [b'{"status":"ok"}', b"not-json", b"", b'{"error":"boom"}']
+        for i in range(20):
+            cases.append((statuses[i % len(statuses)], bodies[(i // len(statuses)) % len(bodies)]))
+
+        class MatrixHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                idx = int(self.path.rsplit("/", 1)[-1])
+                code, raw = cases[idx]
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format, *args):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), MatrixHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            c = KenyaPaymentsClient(f"http://127.0.0.1:{srv.server_port}")
+            for i in range(len(cases)):
+                try:
+                    c._request("GET", f"/matrix/{i}")
+                except (urllib.error.HTTPError, ValueError, json.JSONDecodeError, OSError):
+                    pass
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_route_table_matches_go_registry(self):
+        expected = {
+            "system.health", "system.routes", "system.verify",
+            "payments.stk", "payments.card", "payments.list", "invoices.manage",
+            "payouts.b2c", "payouts.list", "ledger.journals", "ledger.balance",
+            "ledger.trial_balance", "reconcile.run",
+            "mpesa.stk_query", "mpesa.c2b_register", "mpesa.c2b_simulate",
+            "mpesa.b2b", "mpesa.reversal", "mpesa.status", "mpesa.balance",
+            "airtel.stk", "airtel.payout", "airtel.refund", "airtel.status",
+            "airtel.balance", "webhooks.mpesa_stk", "webhooks.mpesa_c2b",
+            "webhooks.mpesa_b2c", "webhooks.mpesa_reversal", "webhooks.airtel",
+            "webhooks.card", "audit.list", "audit.verify",
+        }
+        self.assertTrue(expected.issubset(PREDEFINED_ROUTES))
+        self.assertEqual(PREDEFINED_ROUTES["airtel.balance"], "/v1/airtel/balance")
+
     def test_money_and_vat_helpers(self):
         self.assertEqual(kes_to_cents(1500.50), 150050)
         self.assertEqual(cents_to_kes(150050), "KES 1500.50")
         self.assertEqual(calculate_kenya_vat(100000, exempt=False), (16000, 116000))
         self.assertEqual(calculate_kenya_vat(100000, exempt=True), (0, 100000))
+        self.assertEqual(cents_to_kes(-150050), "KES -1500.50")
+        self.assertEqual(cents_to_kes(-1), "KES -0.01")
+        self.assertEqual(kes_to_cents(-1500.5), -150050)
+        self.assertEqual(kes_to_cents(0.125), 13)
+        self.assertEqual(normalize_provider("M-Pesa"), "mpesa")
+        self.assertEqual(normalize_provider("mpsea"), "mpesa")
+        self.assertEqual(normalize_provider("Airtel Money"), "airtel")
 
     def test_http_client(self):
         c = KenyaPaymentsClient(self.url)
@@ -74,6 +196,12 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
         self.assertEqual(c.reconcile("gck", "mpesa", [])["matched_count"], 1)
         self.assertTrue(c.verify_audit_chain("gck")["valid"])
         self.assertTrue(c.run_verification("gck")["passed"])
+        self.assertEqual(c.card_checkout({"amount_cents": 1000})["id"], "kp_py_1")
+        self.assertEqual(c.airtel_stk({"amount_cents": 1000})["id"], "kp_py_1")
+        self.assertEqual(c.mpesa_stk_query("gck", "ws_CO_1")["id"], "kp_py_1")
+        self.assertEqual(c.list_payments("gck")["routes"], [])
+        self.assertTrue(c.list_routes("mpse")["routes"] == [])
+        self.assertEqual(c.reconcile("gck", "MPESA", [])["matched_count"], 1)
 
 
 if __name__ == "__main__":

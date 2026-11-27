@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,9 +40,8 @@ type MpesaDaraja struct {
 }
 
 func NewMpesaDaraja(cfg MpesaConfig) *MpesaDaraja {
-	if cfg.BaseURL == "" {
-		cfg.BaseURL = "https://sandbox.safaricom.co.ke"
-	}
+	// No implicit sandbox default: a misconfigured live deployment must fail
+	// validation instead of quietly sending money-moving requests to sandbox.
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
@@ -88,19 +88,34 @@ func (m *MpesaDaraja) getOAuthToken(ctx context.Context) (string, error) {
 	}
 	var out struct {
 		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || out.AccessToken == "" {
 		return "", fmt.Errorf("invalid Daraja OAuth response: %s", errorBody(raw))
 	}
 
+	// Honor the provider TTL, renewing a minute early. A fixed 50-minute TTL
+	// used to keep using short-lived tokens and cause recurring 401s.
+	ttl := time.Duration(out.ExpiresIn) * time.Second
+	switch {
+	case ttl <= 0:
+		ttl = 50 * time.Minute
+	case ttl <= 60*time.Second:
+		ttl /= 2
+	default:
+		ttl -= 60 * time.Second
+	}
 	m.mu.Lock()
 	m.cachedTok = out.AccessToken
-	m.tokExpires = time.Now().Add(50 * time.Minute)
+	m.tokExpires = time.Now().Add(ttl)
 	m.mu.Unlock()
 	return out.AccessToken, nil
 }
 
 func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STKResponse, error) {
+	if req.AmountKES <= 0 || req.AmountKES > money.MaxMpesaSingleTxCents/100 {
+		return nil, fmt.Errorf("invalid STK amount %v KES (allowed 1 to 250000)", req.AmountKES)
+	}
 	tok, err := m.getOAuthToken(ctx)
 	if err != nil {
 		return nil, err
@@ -159,6 +174,9 @@ func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 	if out.ResponseCode != "" && out.ResponseCode != "0" {
 		return nil, fmt.Errorf("Daraja STK error %s: %s", out.ResponseCode, out.ResponseDescription)
 	}
+	if out.CheckoutRequestID == "" {
+		return nil, fmt.Errorf("Daraja STK response missing CheckoutRequestID: %s", errorBody(raw))
+	}
 	return &STKResponse{
 		Provider:          "mpesa_daraja",
 		CheckoutRequestID: out.CheckoutRequestID,
@@ -168,6 +186,9 @@ func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 }
 
 func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse, error) {
+	if req.AmountKES <= 0 || req.AmountKES > money.MaxMpesaSingleTxCents/100 {
+		return nil, fmt.Errorf("invalid B2C amount %v KES (allowed 1 to 250000)", req.AmountKES)
+	}
 	tok, err := m.getOAuthToken(ctx)
 	if err != nil {
 		return nil, err
@@ -220,8 +241,14 @@ func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse
 		ConversationID           string `json:"ConversationID"`
 		OriginatorConversationID string `json:"OriginatorConversationID"`
 		ResponseCode             string `json:"ResponseCode"`
+		ResponseDescription      string `json:"ResponseDescription"`
 	}
-	_ = json.Unmarshal(raw, &out)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("invalid Daraja B2C response: %w", err)
+	}
+	if out.ResponseCode != "" && out.ResponseCode != "0" {
+		return nil, fmt.Errorf("Daraja B2C error %s: %s", out.ResponseCode, out.ResponseDescription)
+	}
 	return &B2CResponse{
 		Provider:                 "mpesa_daraja",
 		OriginatorConversationID: out.OriginatorConversationID,
@@ -248,7 +275,7 @@ func ParseSTKCallback(raw []byte) (*ParsedSTKCallback, error) {
 			STKCallback struct {
 				MerchantRequestID string `json:"MerchantRequestID"`
 				CheckoutRequestID string `json:"CheckoutRequestID"`
-				ResultCode        int    `json:"ResultCode"`
+				ResultCode        any    `json:"ResultCode"`
 				ResultDesc        string `json:"ResultDesc"`
 				CallbackMetadata  struct {
 					Item []struct {
@@ -266,22 +293,30 @@ func ParseSTKCallback(raw []byte) (*ParsedSTKCallback, error) {
 	if cb.CheckoutRequestID == "" {
 		return nil, fmt.Errorf("missing CheckoutRequestID in Daraja stkCallback")
 	}
+	if cb.ResultCode == nil {
+		return nil, fmt.Errorf("missing ResultCode in stkCallback")
+	}
+	code, err := jsonIntStrict(cb.ResultCode)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ResultCode in stkCallback: %w", err)
+	}
 	out := &ParsedSTKCallback{
 		MerchantRequestID: cb.MerchantRequestID,
 		CheckoutRequestID: cb.CheckoutRequestID,
-		ResultCode:        cb.ResultCode,
+		ResultCode:        int(code),
 		ResultDesc:        cb.ResultDesc,
 	}
 	for _, it := range cb.CallbackMetadata.Item {
-		switch it.Name {
-		case "Amount":
-			if v, ok := it.Value.(float64); ok {
+		value := jsonAmountString(it.Value)
+		switch {
+		case strings.EqualFold(it.Name, "Amount"):
+			if v, parseErr := strconv.ParseFloat(value, 64); parseErr == nil {
 				out.AmountKES = v
 			}
-		case "MpesaReceiptNumber":
-			out.MpesaReceipt = fmt.Sprint(it.Value)
-		case "PhoneNumber":
-			out.PhoneNumber = fmt.Sprint(it.Value)
+		case strings.EqualFold(it.Name, "MpesaReceiptNumber"):
+			out.MpesaReceipt = value
+		case strings.EqualFold(it.Name, "PhoneNumber"):
+			out.PhoneNumber = value
 		}
 	}
 	return out, nil

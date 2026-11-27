@@ -19,7 +19,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	amount := kp.FromMajor(1500.50)
+	amount := kp.FromMajor(1500) // M-Pesa sends whole shillings
 	if err := kp.ValidateAmount(amount); err != nil {
 		log.Fatal(err)
 	}

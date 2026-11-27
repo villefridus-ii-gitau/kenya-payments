@@ -1,0 +1,91 @@
+package reconcile
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/kenya-payments/kenya-payments/store/nosql"
+)
+
+func TestReconcileProviderTyposDoNotFabricateDiscrepancies(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	defer st.Close()
+	rec := NewService(st, nil)
+	now := time.Now().UTC()
+	if err := st.SavePayment(ctx, &store.PaymentIntent{
+		ID: "p1", TenantID: "gck", Provider: "mpesa_daraja", ExternalRef: "RCPT1",
+		AmountCents: 150000, Status: store.StatusSucceeded, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lines := []StatementLine{{ExternalRef: "RCPT1", AmountCents: 150000}}
+
+	for _, provider := range []string{"mpesa", "MPESA", "M-Pesa", "mpsea", "mpesa_stk", "mpesa_daraja"} {
+		rep, err := rec.Reconcile(ctx, "gck", provider, lines)
+		if err != nil {
+			t.Fatalf("provider %q: %v", provider, err)
+		}
+		if rep.MatchedCount != 1 || rep.MissingInVault != 0 || rep.MissingInStatement != 0 {
+			t.Fatalf("provider %q produced a bogus report: %+v", provider, rep)
+		}
+	}
+	if _, err := rec.Reconcile(ctx, "gck", "stripe", lines); err == nil {
+		t.Fatal("unknown provider must be rejected, not produce a fake report")
+	}
+	if _, err := rec.Reconcile(ctx, "", "mpesa", lines); err == nil {
+		t.Fatal("empty tenant would reconcile every tenant's money")
+	}
+}
+
+func TestReconcileRejectsCurrencyMismatch(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	defer st.Close()
+	rec := NewService(st, nil)
+	if err := st.SavePayment(ctx, &store.PaymentIntent{
+		ID: "p1", TenantID: "gck", Provider: "mpesa", Currency: "KES", ExternalRef: "R1",
+		AmountCents: 100000, Status: store.StatusSucceeded,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := rec.Reconcile(ctx, "gck", "mpesa", []StatementLine{{ExternalRef: "R1", AmountCents: 100000, Currency: "USD"}})
+	if err != nil || rep.MatchedCount != 0 || rep.MismatchCount != 1 {
+		t.Fatalf("currency mismatch not detected: %+v err=%v", rep, err)
+	}
+	rep, err = rec.Reconcile(ctx, "gck", "mpesa", []StatementLine{{ExternalRef: "R1", AmountCents: 100000, Currency: "kes"}})
+	if err != nil || rep.MatchedCount != 1 {
+		t.Fatalf("case-insensitive KES should match: %+v err=%v", rep, err)
+	}
+}
+
+func TestReconcileRejectsEmptyStatement(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	defer st.Close()
+	rec := NewService(st, nil)
+	if _, err := rec.Reconcile(ctx, "gck", "mpesa", nil); err == nil {
+		t.Fatal("empty statement must be rejected")
+	}
+}
+
+func TestReconcileRejectsMalformedStatementsAndDuplicateRows(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	defer st.Close()
+	rec := NewService(st, nil)
+	if _, err := rec.Reconcile(ctx, "gck", "mpesa", []StatementLine{{ExternalRef: "", AmountCents: 100}}); err == nil {
+		t.Fatal("statement line without external_ref must be rejected")
+	}
+	if _, err := rec.Reconcile(ctx, "gck", "mpesa", []StatementLine{{ExternalRef: "R1", AmountCents: -100}}); err == nil {
+		t.Fatal("negative statement amount must be rejected")
+	}
+	rep, err := rec.Reconcile(ctx, "gck", "mpesa", []StatementLine{
+		{ExternalRef: "R1", AmountCents: 100}, {ExternalRef: "R1", AmountCents: 100},
+	})
+	if err != nil || rep.MatchedCount != 0 || rep.MismatchCount != 1 {
+		t.Fatalf("duplicate statement rows: %+v err=%v", rep, err)
+	}
+}

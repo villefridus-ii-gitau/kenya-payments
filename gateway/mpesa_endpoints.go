@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,9 @@ func (m *MpesaDaraja) QuerySTKPush(ctx context.Context, checkoutRequestID string
 	}, token, &out); err != nil {
 		return nil, err
 	}
+	if err := requireProviderAccepted(&out); err != nil {
+		return nil, err
+	}
 	code64, _ := strconv.ParseInt(out.ResultCode, 10, 32)
 	return &STKQueryResponse{
 		ResponseCode: out.ResponseCode, ResponseDescription: out.ResponseDescription,
@@ -108,6 +112,9 @@ func (m *MpesaDaraja) RegisterC2BURLs(ctx context.Context, req C2BRegisterReques
 		"ShortCode": req.ShortCode, "ResponseType": respType,
 		"ConfirmationURL": req.ConfirmationURL, "ValidationURL": req.ValidationURL,
 	}, token, &out); err != nil {
+		return nil, err
+	}
+	if err := requireProviderAccepted(&out); err != nil {
 		return nil, err
 	}
 	originator := out.OriginatorConversationID
@@ -174,6 +181,9 @@ func (m *MpesaDaraja) SimulateC2B(ctx context.Context, req C2BSimulateRequest) (
 	}, token, &out); err != nil {
 		return nil, err
 	}
+	if err := requireProviderAccepted(&out); err != nil {
+		return nil, err
+	}
 	originator := out.OriginatorConversationID
 	if originator == "" {
 		originator = out.OriginatorConversationID2
@@ -230,6 +240,9 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL),
 		"Occasion":                 req.OriginatorConversationID,
 	}, token, &out); err != nil {
+		return nil, err
+	}
+	if err := requireProviderAccepted(&out); err != nil {
 		return nil, err
 	}
 	return &B2BResponse{
@@ -298,6 +311,9 @@ func (m *MpesaDaraja) Reverse(ctx context.Context, req ReversalRequest) (*Revers
 	if err := m.do(ctx, "/mpesa/reversal/v1/request", payload, token, &out); err != nil {
 		return nil, err
 	}
+	if err := requireProviderAccepted(&out); err != nil {
+		return nil, err
+	}
 	return &ReversalResponse{
 		ConversationID: out.ConversationID, OriginatorConversationID: out.OriginatorConversationID,
 		ResponseCode: out.ResponseCode, ResponseDescription: out.ResponseDescription,
@@ -348,6 +364,9 @@ func (m *MpesaDaraja) TransactionStatus(ctx context.Context, req TransactionStat
 	}, token, &out); err != nil {
 		return nil, err
 	}
+	if err := requireProviderAccepted(&out); err != nil {
+		return nil, err
+	}
 	return &TransactionStatusResponse{
 		ConversationID: out.ConversationID, OriginatorConversationID: out.OriginatorConversationID,
 		ResponseCode: out.ResponseCode, ResponseDescription: out.ResponseDescription,
@@ -392,6 +411,9 @@ func (m *MpesaDaraja) AccountBalance(ctx context.Context, req AccountBalanceRequ
 	}, token, &out); err != nil {
 		return nil, err
 	}
+	if err := requireProviderAccepted(&out); err != nil {
+		return nil, err
+	}
 	return &AccountBalanceResponse{
 		ConversationID: out.ConversationID, OriginatorConversationID: out.OriginatorConversationID,
 		ResponseCode: out.ResponseCode, ResponseDescription: out.ResponseDescription,
@@ -416,4 +438,31 @@ func defaultString(v, fallback string) string {
 		return fallback
 	}
 	return v
+}
+
+// requireProviderAccepted fails closed when Daraja accepts the HTTP request
+// but rejects the operation in its ResponseCode field. Returning the response
+// as success would book journals for operations the provider never performed.
+func requireProviderAccepted(out any) error {
+	v := reflect.ValueOf(out)
+	if v.Kind() == reflect.Pointer {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	codeField := v.FieldByName("ResponseCode")
+	descField := v.FieldByName("ResponseDescription")
+	if !codeField.IsValid() || codeField.Kind() != reflect.String {
+		return nil
+	}
+	code := codeField.String()
+	if code == "" || code == "0" {
+		return nil
+	}
+	desc := ""
+	if descField.IsValid() && descField.Kind() == reflect.String {
+		desc = descField.String()
+	}
+	return fmt.Errorf("Daraja rejected request: code=%s description=%s", code, desc)
 }

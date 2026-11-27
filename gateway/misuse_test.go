@@ -1,0 +1,190 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestCallbackParsersRejectMalformedFinancialData(t *testing.T) {
+	if _, err := ParseC2BCallback([]byte(`{"TransID":"T1","TransAmount":"-100.00"}`)); err == nil {
+		t.Fatal("negative C2B amount must be rejected")
+	}
+	if _, err := ParseC2BCallback([]byte(`{"TransID":"T1","TransAmount":1500}`)); err != nil {
+		t.Fatalf("numeric C2B amount should be accepted: %v", err)
+	}
+	if _, err := ParseResultCallback([]byte(`{"ConversationID":"AG1","ResultCode":"not-a-number"}`)); err == nil {
+		t.Fatal("malformed ResultCode must not be treated as success")
+	}
+	if _, err := ParseResultCallback([]byte(`{"ConversationID":"AG1"}`)); err == nil {
+		t.Fatal("missing ResultCode must be rejected")
+	}
+	if _, err := ParseAirtelCallback([]byte(`{"transaction":{"id":"AT1","status":"SUCCESS","amount":"abc"}}`)); err == nil {
+		t.Fatal("malformed Airtel amount must be rejected")
+	}
+	cb, err := ParseAirtelCallback([]byte(`{"transaction":{"id":"AT1","status":"SUCCESS","amount":"-5.00"}}`))
+	if err == nil || cb != nil {
+		t.Fatalf("negative Airtel amount must be rejected, got %+v %v", cb, err)
+	}
+}
+
+func TestSTKCallbackMetadataIsCaseInsensitive(t *testing.T) {
+	raw := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1","ResultCode":0.0,"CallbackMetadata":{"Item":[
+		{"Name":"amount","Value":"1500.50"},
+		{"Name":"mpesaReceiptNumber","Value":"RCPT1"}
+	]}}}}`)
+	cb, err := ParseSTKCallback(raw)
+	if err != nil || cb.MpesaReceipt != "RCPT1" || cb.AmountKES != 1500.5 {
+		t.Fatalf("callback = %+v, err=%v", cb, err)
+	}
+}
+
+func TestExtendedEndpointsRejectTypeConfusedResponses(t *testing.T) {
+	body := `{"ResponseCode":"0","ResultCode":"0","ConversationID":"AG1"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	mp := NewMpesaDaraja(MpesaConfig{BaseURL: srv.URL, ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "1"})
+	mp.cachedTok, mp.tokExpires = "tok", time.Now().Add(time.Hour)
+	air := NewAirtelMoney(AirtelConfig{BaseURL: srv.URL, Token: "tok"})
+
+	calls := []struct {
+		name string
+		run  func() error
+	}{
+		{"stk query", func() error { _, err := mp.QuerySTKPush(context.Background(), "ws_CO_1"); return err }},
+		{"c2b register", func() error {
+			_, err := mp.RegisterC2BURLs(context.Background(), C2BRegisterRequest{ShortCode: "1", ConfirmationURL: "https://cb.ke"})
+			return err
+		}},
+		{"c2b simulate", func() error {
+			_, err := mp.SimulateC2B(context.Background(), C2BSimulateRequest{ShortCode: "1", MSISDN: "0712345678", AmountCents: 10000})
+			return err
+		}},
+		{"b2b", func() error {
+			_, err := mp.SendB2B(context.Background(), B2BRequest{RecipientShortCode: "2", AmountCents: 10000})
+			return err
+		}},
+		{"reversal", func() error {
+			_, err := mp.Reverse(context.Background(), ReversalRequest{TransactionID: "T1", ReversalType: ReversalFull})
+			return err
+		}},
+		{"status", func() error {
+			_, err := mp.TransactionStatus(context.Background(), TransactionStatusRequest{TransactionID: "T1"})
+			return err
+		}},
+		{"balance", func() error { _, err := mp.AccountBalance(context.Background(), AccountBalanceRequest{}); return err }},
+		{"airtel status", func() error {
+			_, err := air.QueryTransaction(context.Background(), "0712345678", "AT1")
+			return err
+		}},
+		{"airtel balance", func() error { _, err := air.QueryBalance(context.Background(), "0712345678"); return err }},
+	}
+	for _, malformed := range []string{`null`, `[]`, `{"ResponseCode":123}`, `{"ResultCode":{"x":1}}`, `{"ResponseCode":"1","ResponseDescription":"bad"}`} {
+		body = malformed
+		for _, call := range calls {
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						t.Fatalf("%s with %s panicked: %v", call.name, malformed, rec)
+					}
+				}()
+				_ = call.run()
+			}()
+		}
+	}
+}
+
+func TestCallbacksRejectMissingSuccessSignals(t *testing.T) {
+	if _, err := ParseSTKCallback([]byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1"}}}`)); err == nil {
+		t.Error("stkCallback without ResultCode must be rejected")
+	}
+	if _, err := ParseSTKCallback([]byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1","ResultCode":null}}}`)); err == nil {
+		t.Error("stkCallback with null ResultCode must be rejected")
+	}
+	airtel, err := ParseAirtelCallback([]byte(`{"transaction":{"id":"AT1","resultCode":"0","amount":"1000.00"}}`))
+	if err != nil || !airtel.Succeeded() {
+		t.Fatalf("Airtel resultCode 0 should mean success: %+v err=%v", airtel, err)
+	}
+}
+
+func TestProviderErrorKeepsTypedCodes(t *testing.T) {
+	err := parseProviderError("mpesa", "/stk", 400, []byte(`{"ResponseCode":1,"ResponseDescription":"bad\nrequest"}`))
+	pe, ok := err.(*ProviderError)
+	if !ok {
+		t.Fatalf("expected *ProviderError, got %T", err)
+	}
+	if pe.Code != "1" || pe.Message != "bad request" {
+		t.Fatalf("typed provider code lost: %+v", pe)
+	}
+	err = parseProviderError("airtel", "/pay", 503, []byte(`{"resultCode":0,"resultDesc":"offline"}`))
+	pe, ok = err.(*ProviderError)
+	if !ok || pe.Code != "0" || pe.Message != "offline" {
+		t.Fatalf("result code lost: %+v", err)
+	}
+}
+
+func TestProviderHelpersHandleBadInputs(t *testing.T) {
+	if got := parseKESAmountToCentsMustFail("-0.50"); got != -50 {
+		t.Fatalf("negative decimal amount = %d, want -50", got)
+	}
+	if _, err := parseKESAmountToCents("100000000000000000"); err == nil {
+		t.Fatal("overflowing provider amount must be rejected")
+	}
+	if got := amountStringFromCents(-1); got != "-0.01" {
+		t.Fatalf("amountStringFromCents(-1) = %q", got)
+	}
+	if got := amountStringFromCents(minInt64()); got != "-92233720368547758.08" {
+		t.Fatalf("amountStringFromCents(MinInt64) = %q", got)
+	}
+	if n, err := jsonIntStrict("not-a-number"); err == nil || n != 0 {
+		t.Fatalf("jsonIntStrict accepted junk: %d %v", n, err)
+	}
+}
+
+func parseKESAmountToCentsMustFail(raw string) int64 {
+	got, err := parseKESAmountToCents(raw)
+	if err != nil {
+		panic(err)
+	}
+	return got
+}
+
+func minInt64() int64 { return -1 << 63 }
+
+func TestHTTPClientSurvivesReplacedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	http.DefaultTransport = &recordingTransport{}
+	client := newHTTPClient(0)
+	if client == nil || client.Transport == nil {
+		t.Fatal("newHTTPClient returned no usable transport")
+	}
+}
+
+type recordingTransport struct{}
+
+func (recordingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+}
+
+func TestWebhookSignaturePrefixCaseInsensitive(t *testing.T) {
+	body := []byte(`{"event":"charge.success"}`)
+	sig := SignCardWebhookHMAC256("secret", body)
+	if !VerifyCardWebhookSignature("secret", body, "SHA256="+sig) {
+		t.Fatal("upper-case SHA256 prefix must be accepted")
+	}
+	if !VerifyCardWebhookSignature("secret", body, "Sha256= "+sig+" ") {
+		t.Fatal("mixed-case prefix with whitespace must be accepted")
+	}
+	if VerifyCardWebhookSignature("", body, sig) {
+		t.Fatal("empty secret must fail closed")
+	}
+	if !bytes.Equal(body, []byte(`{"event":"charge.success"}`)) {
+		t.Fatal("body mutated")
+	}
+}

@@ -103,10 +103,14 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 	}
 
 	rep := &VerificationReport{TenantID: r.opts.TenantID, Passed: true}
+	var discoveryErr error
 	if r.opts.Hub != nil && r.opts.Hub.Store != nil {
 		rep.StoreInfo = r.opts.Hub.Store.DriverInfo()
 		if sqlSt, ok := extractSQLStore(r.opts.Hub.Store); ok {
-			if tables, err := sqlSt.DiscoverTables(ctx); err == nil {
+			tables, err := sqlSt.DiscoverTables(ctx)
+			if err != nil {
+				discoveryErr = fmt.Errorf("table discovery: %w", err)
+			} else {
 				rep.Tables = tables
 			}
 		}
@@ -124,6 +128,7 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 		rep.Total++
 		rep.Checks = append(rep.Checks, cr)
 	}
+	record("SQL table discovery", discoveryErr, fmt.Sprintf("%d tables", len(rep.Tables)))
 
 	// 1. Health endpoint
 	code, body, err := r.call(ctx, http.MethodGet, baseURL+routes.PathHealth, nil)
@@ -227,8 +232,8 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 		"tenant_id": r.opts.TenantID, "provider": "mpesa",
 		"lines": []map[string]any{{"external_ref": receipt, "amount_cents": 150000}},
 	})
-	if err == nil && code != 200 {
-		err = fmt.Errorf("reconcile failed: %d %s", code, string(body))
+	if err == nil && (code != 200 || jsonIntField(body, "matched_count") < 1 || jsonIntField(body, "missing_in_vault") > 0) {
+		err = fmt.Errorf("reconcile did not match the receipt: %d %s", code, string(body))
 	}
 	record("Settlement statement reconciliation", err, receipt+" matched")
 
@@ -305,6 +310,15 @@ func (r *Runner) call(ctx context.Context, method, endpoint string, payload any)
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, raw, err
+}
+
+func jsonIntField(body []byte, field string) int {
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return 0
+	}
+	v, _ := m[field].(float64)
+	return int(v)
 }
 
 func jsonBoolField(body []byte, field string) bool {

@@ -142,8 +142,8 @@ func TestAirtelEngineFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pi.Rail != store.RailAirtelMoney || pi.Provider != "mpesa" {
-		t.Fatalf("expected Airtel rail/provider, got %+v", pi)
+	if pi.Rail != store.RailAirtelMoney || pi.Provider != "airtel_money_ke" {
+		t.Fatalf("expected Airtel rail/provider tag, got %+v", pi)
 	}
 	cb, _ := json.Marshal(map[string]any{"transaction": map[string]any{
 		"id": "AT-CB-1", "status": "SUCCESSFUL", "amount": "1500.00", "currency": "KES",

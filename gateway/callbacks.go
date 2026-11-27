@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -35,15 +36,16 @@ func ParseC2BCallback(raw []byte) (*C2BCallback, error) {
 		payload = envelope.Body
 	}
 	var in struct {
+		CallbackType      string `json:"CallbackType"`
 		TransactionType   string `json:"TransactionType"`
 		TransID           string `json:"TransID"`
 		TransTime         string `json:"TransTime"`
-		TransAmount       string `json:"TransAmount"`
+		TransAmount       any    `json:"TransAmount"`
 		TransAmountNum    any    `json:"TransAmountNumeric"`
 		BusinessShortCode string `json:"BusinessShortCode"`
 		BillRefNumber     string `json:"BillRefNumber"`
 		InvoiceNumber     string `json:"InvoiceNumber"`
-		OrgAccountBalance string `json:"OrgAccountBalance"`
+		OrgAccountBalance any    `json:"OrgAccountBalance"`
 		ThirdPartyTransID string `json:"ThirdPartyTransID"`
 		MSISDN            string `json:"MSISDN"`
 		FirstName         string `json:"FirstName"`
@@ -53,20 +55,20 @@ func ParseC2BCallback(raw []byte) (*C2BCallback, error) {
 	if err := json.Unmarshal(payload, &in); err != nil {
 		return nil, err
 	}
-	amountRaw := in.TransAmount
-	if amountRaw == "" && in.TransAmountNum != nil {
-		amountRaw = fmt.Sprint(in.TransAmountNum)
+	amountRaw := jsonAmountString(in.TransAmount)
+	if amountRaw == "" {
+		amountRaw = jsonAmountString(in.TransAmountNum)
 	}
 	if in.TransID == "" && amountRaw == "" {
 		return nil, fmt.Errorf("missing TransID/TransAmount in C2B callback")
 	}
-	amount, err := parseKESAmountToCents(amountRaw)
+	amount, err := parseProviderAmount(amountRaw)
 	if err != nil {
 		return nil, fmt.Errorf("invalid C2B TransAmount: %w", err)
 	}
-	balance, _ := parseKESAmountToCents(in.OrgAccountBalance)
+	balance, _ := parseKESAmountToCents(jsonAmountString(in.OrgAccountBalance))
 	kind := "Confirmation"
-	if strings.Contains(string(payload), "Validation") {
+	if strings.EqualFold(in.CallbackType, "Validation") || strings.Contains(strings.ToLower(string(payload)), "validation") {
 		kind = "Validation"
 	}
 	return &C2BCallback{
@@ -141,16 +143,23 @@ func ParseResultCallback(raw []byte) (*ResultCallback, error) {
 	if in.ConversationID == "" && in.TransactionID == "" && in.OriginatorConversationID == "" {
 		return nil, fmt.Errorf("missing conversation identifiers in result callback")
 	}
+	if in.ResultCode == nil {
+		return nil, fmt.Errorf("missing ResultCode in result callback")
+	}
+	code, err := jsonIntStrict(in.ResultCode)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ResultCode in result callback: %w", err)
+	}
 	out := &ResultCallback{
 		OriginatorConversationID: in.OriginatorConversationID,
 		ConversationID:           in.ConversationID,
 		TransactionID:            in.TransactionID,
-		ResultCode:               jsonInt(in.ResultCode),
+		ResultCode:               code,
 		ResultDesc:               in.ResultDesc,
 		ResultParameters:         make(map[string]string, len(in.ResultParameters.ResultParameter)),
 	}
 	for _, p := range in.ResultParameters.ResultParameter {
-		out.ResultParameters[p.Key] = fmt.Sprint(p.Value)
+		out.ResultParameters[p.Key] = jsonAmountString(p.Value)
 	}
 	return out, nil
 }
@@ -202,9 +211,14 @@ func (a *AirtelCallback) Succeeded() bool {
 	switch strings.ToUpper(strings.TrimSpace(a.Status)) {
 	case "SUCCESS", "SUCCESSFUL", "COMPLETED", "PAID", "0":
 		return true
-	default:
-		return false
+	case "":
+		// Some Airtel status callbacks carry only resultCode.
+		switch strings.TrimSpace(a.ResultCode) {
+		case "0", "00":
+			return true
+		}
 	}
+	return false
 }
 
 // ParseAirtelCallback decodes Airtel Money payment/status callbacks.
@@ -242,32 +256,51 @@ func ParseAirtelCallback(raw []byte) (*AirtelCallback, error) {
 	if err := json.Unmarshal(payload, &in); err != nil {
 		return nil, err
 	}
-	id := fmt.Sprint(firstNonNil(in.TransactionID, in.ID))
-	if id == "" || id == "<nil>" {
+	id := jsonAmountString(firstNonNil(in.TransactionID, in.ID))
+	if id == "" {
 		return nil, fmt.Errorf("missing Airtel transaction ID")
 	}
-	refID := ""
-	if in.ReferenceID != nil {
-		refID = fmt.Sprint(in.ReferenceID)
+	refID := jsonAmountString(in.ReferenceID)
+	resultCode := jsonAmountString(in.ResultCode)
+	amountRaw := jsonAmountString(in.Amount)
+	amount := int64(0)
+	if amountRaw != "" {
+		parsed, parseErr := parseProviderAmount(amountRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("invalid Airtel amount: %w", parseErr)
+		}
+		amount = parsed
 	}
-	resultCode := ""
-	if in.ResultCode != nil {
-		resultCode = fmt.Sprint(in.ResultCode)
-	}
-	amountRaw := ""
-	if in.Amount != nil {
-		amountRaw = fmt.Sprint(in.Amount)
-	}
-	amount, _ := parseKESAmountToCents(amountRaw)
 	msisdn := in.MSISDN
 	if msisdn == "" {
 		msisdn = in.Subscriber.MSISDN
 	}
 	return &AirtelCallback{
 		TransactionID: id, ReferenceID: refID,
-		Status: in.Status, AmountCents: amount, Currency: defaultString(in.Currency, "KES"),
+		Status: in.Status, AmountCents: amount, Currency: defaultString(strings.TrimSpace(in.Currency), "KES"),
 		MSISDN: msisdn, ResultCode: resultCode, ResultDesc: in.ResultDesc,
 	}, nil
+}
+
+// jsonAmountString renders provider-supplied JSON scalars without switching
+// large numbers to exponent notation, which the decimal amount parser rejects.
+func jsonAmountString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case json.Number:
+		return x.String()
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case int:
+		return strconv.Itoa(x)
+	default:
+		return fmt.Sprint(x)
+	}
 }
 
 func firstNonNil(values ...any) any {
