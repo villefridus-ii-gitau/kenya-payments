@@ -1,10 +1,22 @@
 # M-Pesa Daraja 2.0, Airtel Money & Card Webhooks
 
+This page lists what is implemented. For a step-by-step explanation of STK Push,
+callbacks and configuration, start with [Getting Started](getting-started.md).
+
+## The payment lifecycle in one paragraph
+
+You call `STKPush`; Safaricom prompts the customer. Your `STKPush` result is
+`pending`, not `succeeded`. Safaricom later sends a callback to your
+`CallbackURL`. Your application passes that raw body to `HandleCallback`, which
+checks the signature/token (if you mounted the HTTP API), verifies the amount,
+dedupes replays, marks the payment `succeeded`, and posts a balanced ledger
+journal exactly once.
+
 ## Implemented M-Pesa Daraja 2.0 endpoints (`gateway.MpesaDaraja`)
 
 | Operation | Method | Daraja path |
 |---|---|---|
-| OAuth token (cached 50 min) | `GET` | `/oauth/v1/generate?grant_type=client_credentials` |
+| OAuth token (cached using provider `expires_in`, renewed early) | `GET` | `/oauth/v1/generate?grant_type=client_credentials` |
 | STK Push | `InitiateSTKPush` | `/mpesa/stkpush/v1/processrequest` |
 | STK Push query | `QuerySTKPush` | `/mpesa/stkpushquery/v1/query` |
 | C2B URL registration | `RegisterC2BURLs` | `/mpesa/c2b/v1/registerurl` |

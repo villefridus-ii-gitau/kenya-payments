@@ -12,7 +12,8 @@ def main() -> None:
     if not url:
         print("2. Set KP_URL=http://localhost:8093 to run live calls.")
         return
-    c = KenyaPaymentsClient(url)
+    token = os.environ.get("KP_API_TOKEN", "")
+    c = KenyaPaymentsClient(url, api_token=token)
     print("2. Health:", c.health())
     print("3. Verification:", c.run_verification("python-kp")["passed"])
 

@@ -17,6 +17,7 @@ from kenya_payments import (
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        self.server.last_auth = self.headers.get("Authorization")
         p = self.path.split("?", 1)[0]
         if p == PREDEFINED_ROUTES["system.health"]:
             self._send(200, {"status": "ok"})
@@ -93,6 +94,11 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as bad:
             c._request("GET", "/badrequest")
         self.assertEqual(bad.exception.code, 400)
+
+    def test_api_token_header(self):
+        c = KenyaPaymentsClient(self.url, api_token="sdk-token")
+        c.health()
+        self.assertEqual(self.srv.last_auth, "Bearer sdk-token")
 
     def test_request_timeout(self):
         class SlowHandler(BaseHTTPRequestHandler):

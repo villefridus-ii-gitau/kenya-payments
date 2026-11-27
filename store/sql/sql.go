@@ -336,9 +336,8 @@ func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
 
 // getPaymentByRowKey is the O(1) point lookup used by the secondary indexes.
 func (s *Store) getPaymentByRowKey(ctx context.Context, key string) (*store.PaymentIntent, error) {
-	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payments"), s.ph(1)), key)
 	var raw string
-	if err := row.Scan(&raw); err != nil {
+	if err := s.scanRowRetryBusy(ctx, &raw, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payments"), s.ph(1)), key); err != nil {
 		if err == stdsql.ErrNoRows {
 			return nil, store.ErrNotFound
 		}
@@ -352,9 +351,8 @@ func (s *Store) getPaymentByRowKey(ctx context.Context, key string) (*store.Paym
 }
 
 func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.PaymentIntent, error) {
-	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payments"), s.ph(1)), tenantID+"::"+id)
 	var raw string
-	if err := row.Scan(&raw); err != nil {
+	if err := s.scanRowRetryBusy(ctx, &raw, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payments"), s.ph(1)), tenantID+"::"+id); err != nil {
 		if err == stdsql.ErrNoRows {
 			return nil, store.ErrNotFound
 		}
@@ -467,9 +465,8 @@ func (s *Store) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
 }
 
 func (s *Store) GetInvoice(ctx context.Context, tenantID, id string) (*store.Invoice, error) {
-	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("invoices"), s.ph(1)), tenantID+"::"+id)
 	var raw string
-	if err := row.Scan(&raw); err != nil {
+	if err := s.scanRowRetryBusy(ctx, &raw, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("invoices"), s.ph(1)), tenantID+"::"+id); err != nil {
 		if err == stdsql.ErrNoRows {
 			return nil, store.ErrNotFound
 		}
@@ -509,9 +506,8 @@ func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
 }
 
 func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payout, error) {
-	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payouts"), s.ph(1)), tenantID+"::"+id)
 	var raw string
-	if err := row.Scan(&raw); err != nil {
+	if err := s.scanRowRetryBusy(ctx, &raw, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payouts"), s.ph(1)), tenantID+"::"+id); err != nil {
 		if err == stdsql.ErrNoRows {
 			return nil, store.ErrNotFound
 		}
@@ -684,9 +680,8 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
 	tbl := s.table("audit_log")
-	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s ORDER BY seq DESC LIMIT 1`, tbl, s.ph(1)), tenantID)
 	var p string
-	if err := row.Scan(&p); err != nil {
+	if err := s.scanRowRetryBusy(ctx, &p, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s ORDER BY seq DESC LIMIT 1`, tbl, s.ph(1)), tenantID); err != nil {
 		if err == stdsql.ErrNoRows {
 			return nil, nil
 		}

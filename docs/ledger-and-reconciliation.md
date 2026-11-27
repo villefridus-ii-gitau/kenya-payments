@@ -1,5 +1,57 @@
 # Double-Entry Ledger, Kenya VAT & Reconciliation
 
-- `ledger.Service.PostJournal` enforces `SUM(debits) == SUM(credits)` and positive cent lines.
-- Marketplace collections split automatically into `mpesa_clearing` (debit), `platform_fee_revenue` (credit), and `escrow:<beneficiary>` (credit).
-- `reconcile.Service.Reconcile` compares vault settlements against external M-Pesa/Bank statement lines and classifies `matched`, `amount_mismatch`, `missing_in_vault`, and `missing_in_statement`.
+Money in this library is always integer KES cents. A settlement does not just
+change a payment status: it writes a **journal** with debits and credits that
+must balance exactly.
+
+## What a settlement looks like
+
+For a KES 1500.00 payment with a 5% platform fee:
+
+```
+mpesa_clearing        DEBIT  150000
+platform_fee_revenue  CREDIT   7500
+merchant_revenue      CREDIT 142500
+```
+
+`SUM(debits) == SUM(credits)` is enforced. If it does not balance, the journal is
+rejected and the payment is not marked settled.
+
+Refunds and partial reversals post the opposite entries for the reversed
+amount, and pro-rate the fee/ beneficiary split. The remaining balance is
+tracked on `PaymentIntent.ReversedCents`; only a full reversal marks the payment
+terminal.
+
+## Kenya VAT
+
+`kp.CalculateVAT(subtotalCents, exempt)` applies 16% VAT, rounded to the nearest
+cent. Medical/VAT-exempt lines pass `exempt=true`. `kp.SplitAmount(total, feeBps)`
+divides a total into platform fee and beneficiary amounts that always add back
+to the exact cent.
+
+## Reconciliation
+
+`client.Reconcile(ctx, tenantID, provider, lines)` compares your settlement
+statement with succeeded vault payments. Each line needs an `external_ref`
+(receipt/transaction ID), `amount_cents` and optionally `currency`.
+
+Result statuses:
+
+- `matched` — reference, amount and currency agree
+- `amount_mismatch` — same reference, different amount
+- `currency_mismatch` — same reference and amount, different currency
+- `missing_in_vault` — statement line has no matching payment
+- `missing_in_statement` — payment has no matching statement line
+- `duplicate_in_statement` — the same reference appears twice
+
+Provider names are normalized: `"M-Pesa"`, `"mpesa_daraja"` and the typo
+`"mpsea"` all match M-Pesa payments. Unknown provider names, empty statements
+and empty tenant IDs are rejected rather than producing a misleading report.
+
+## Auditing
+
+`client.TrialBalance(ctx, tenantID, "KES")` confirms total debits equal total
+credits and reports `has_postings` so an empty ledger is not mistaken for a
+healthy one. `client.VerifyAuditChain(ctx, tenantID)` verifies the SHA-256 hash
+chain of redacted audit entries. When no tenant is given to the low-level
+verifier, each tenant's chain is verified independently.

@@ -126,12 +126,14 @@ type Params = Record<string, string | number | undefined>;
 export class KenyaPaymentsClient {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
+  private readonly authToken: string;
 
-  constructor(baseUrl: string = 'http://localhost:8093', timeoutMs = 15000) {
+  constructor(baseUrl: string = 'http://localhost:8093', timeoutMs = 15000, authToken = '') {
     const trimmed = baseUrl.trim().replace(/\/+$/, '');
     if (!trimmed) throw new Error('baseUrl is required');
     this.baseUrl = trimmed;
     this.timeoutMs = timeoutMs;
+    this.authToken = authToken;
   }
 
   private path(route: string, params?: Params): string {
@@ -293,9 +295,13 @@ export class KenyaPaymentsClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json', Accept: 'application/json',
+      };
+      if (this.authToken) headers.Authorization = `Bearer ${this.authToken}`;
       const res = await fetch(`${this.baseUrl}${path}`, {
         method,
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers,
         body: payload === undefined ? undefined : JSON.stringify(payload),
         signal: controller.signal,
       });

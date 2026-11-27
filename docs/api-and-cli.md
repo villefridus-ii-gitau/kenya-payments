@@ -1,5 +1,37 @@
 # CLI & HTTP REST API Reference (`kenya-payments`)
 
+New here? Read [Getting Started](getting-started.md) first. This page is a
+reference for the CLI and the HTTP API you get when you call `kp.Mount(...)`.
+
+## How HTTP requests work
+
+1. **Reads** (`GET`) require a `tenant_id` query parameter. Without it the API
+   returns `400`; it will never silently return every tenant's records.
+2. **Mutations** (`POST`) require `Authorization: Bearer <APIAuthToken>` unless
+   your own middleware authenticates the request, or you explicitly opt out for
+   local development. Unconfigured mutations return `503`.
+3. **Provider webhooks** are authenticated separately:
+   - M-Pesa: `X-KP-Webhook-Token` or `X-KP-Webhook-Signature`, using
+     `Config.MpesaWebhookSecret`.
+   - Airtel: `X-Airtel-Signature`, using `Config.AirtelWebhookSecret`.
+   - Card: `X-Paystack-Signature` / `X-Webhook-Signature`, using the card webhook
+     secret.
+4. Errors are JSON: `{"error":"..."}`. HTTP status codes follow normal REST
+   conventions, with `502`/`504` for upstream provider failures.
+
+### Example
+
+```bash
+# List payments for one tenant
+curl 'http://127.0.0.1:8093/api/payments/v1/payments?tenant_id=demo'
+
+# Start an STK Push (mutation)
+curl -X POST http://127.0.0.1:8093/api/payments/v1/payments/stk-push \
+  -H 'Authorization: Bearer my-admin-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"demo","order_reference":"ORD-1","phone":"0712345678","amount_cents":10000}'
+```
+
 ## CLI
 
 - `kenya-payments routes [--category ...]` (categories: `all`, `system`, `payments`, `invoices`, `payouts`, `ledger`, `reconcile`, `mpesa`, `airtel`, `webhooks`, `audit`)

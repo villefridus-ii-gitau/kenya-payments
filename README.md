@@ -1,6 +1,49 @@
-# kenya-payments — Kenyan Payment Orchestration, M-Pesa Daraja, Double-Entry Ledger & Reconciliation SDK
+# kenya-payments
 
-A modular, database-agnostic **Kenyan Payment Orchestration, M-Pesa Daraja 2.0 (STK/C2B/B2C), Airtel Money, Card/PesaLink, KRA VAT Invoice & Double-Entry Ledger SDK**.
+A Go library for Kenyan payments: **M-Pesa Daraja (STK, C2B, B2C, B2B, reversals), Airtel Money, card/PesaLink, KRA VAT invoices, a double-entry ledger, reconciliation and a tamper-evident audit trail**.
+
+## Start here
+
+**New to the library?** Read the [Getting Started guide](docs/getting-started.md). It explains the vocabulary, walks through a mock STK Push and callback, then shows a production M-Pesa configuration and HTTP mounting.
+
+### The shortest possible example
+
+```bash
+go get github.com/kenya-payments/kenya-payments
+```
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    kp "github.com/kenya-payments/kenya-payments"
+)
+
+func main() {
+    client, err := kp.NewMemoryClient() // zero-config mock: no real money moves
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer client.Close()
+
+    payment, err := client.STKPush(context.Background(), kp.STKPushRequest{
+        TenantID: "demo", OrderReference: "ORD-1",
+        Phone: "0712345678", AmountCents: 150000, // KES 1500.00
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(payment.ID, payment.Status)
+}
+```
+
+`NewMemoryClient()` uses an in-memory store and a mock provider. For real
+M-Pesa you must supply `BaseURL`, `ConsumerKey`, `ConsumerSecret`, `ShortCode`,
+`Passkey` and callback URLs — see the [configuration checklist](docs/getting-started.md#7-configure-real-m-pesa).
 
 ## Core Capabilities
 
@@ -11,7 +54,7 @@ A modular, database-agnostic **Kenyan Payment Orchestration, M-Pesa Daraja 2.0 (
 - **Immutable SHA-256 Financial Audit Chain & PII Redaction** ([`audit/`](audit/audit.go), [`redaction/`](redaction/redaction.go)).
 - **Predefined Routes, Smart 404 Suggestions, Embedded Studio UI (`/ui/`), CLI, Go/Python/TS SDKs**.
 
-## Use it as a Go package (single import)
+## Using the single-import API (once you know the basics)
 
 The module root is the public API. Import it once and use the exported functions
 and the `Client` facade — no need to know the internal package layout:
@@ -67,7 +110,7 @@ statuses; unknown rails are rejected instead of silently choosing M-Pesa.
 HTTP list filters (`?rail=`, `?status=`), route categories (`?category=mpse`)
 and reconciliation requests use the same normalization.
 
-## Quick Start
+## Developing on this repository
 
 ```bash
 go vet ./...

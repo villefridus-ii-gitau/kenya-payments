@@ -146,12 +146,18 @@ def normalize_route_category(category: str) -> str:
 
 
 class KenyaPaymentsClient:
-    def __init__(self, base_url: str = "http://localhost:8093", timeout: int = 15) -> None:
+    def __init__(
+        self,
+        base_url: str = "http://localhost:8093",
+        timeout: int = 15,
+        api_token: str = "",
+    ) -> None:
         base_url = base_url.strip().rstrip("/")
         if not base_url:
             raise ValueError("base_url is required")
         self.base_url = base_url
         self.timeout = timeout
+        self.api_token = api_token
 
     # -- system -----------------------------------------------------------
     def health(self) -> Dict[str, Any]:
@@ -275,10 +281,11 @@ class KenyaPaymentsClient:
         if params:
             path += "?" + urllib.parse.urlencode(params)
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.api_token:
+            headers["Authorization"] = "Bearer " + self.api_token
         req = urllib.request.Request(
-            f"{self.base_url}{path}", data=data,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            method=method,
+            f"{self.base_url}{path}", data=data, headers=headers, method=method,
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             raw = resp.read(MAX_RESPONSE_BYTES + 1)

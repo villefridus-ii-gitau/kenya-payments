@@ -19,6 +19,25 @@ test('money helpers & routes', () => {
   assert.equal(normalizeRouteCategory('M-Pesa'), 'mpesa');
 });
 
+test('client sends API auth token', async () => {
+  let lastAuth = '';
+  const srv = http.createServer((req, res) => {
+    lastAuth = req.headers.authorization ?? '';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok' }));
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  if (!addr || typeof addr === 'string') throw new Error('bad addr');
+  const client = new KenyaPaymentsClient(`http://127.0.0.1:${addr.port}`, 15000, 'sdk-token');
+  try {
+    await client.health();
+    assert.equal(lastAuth, 'Bearer sdk-token');
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
 test('client request timeout is enforced', async () => {
   const srv = http.createServer((_req, res) => {
     setTimeout(() => {
