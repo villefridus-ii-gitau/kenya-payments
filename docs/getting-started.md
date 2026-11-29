@@ -167,37 +167,36 @@ safe := kp.Redact("call 0712345678 or jane@example.co.ke")
 
 ## 7. Configure real M-Pesa
 
-Consumer key and secret alone are not enough. The library deliberately refuses
-to guess your environment — it will not silently send live requests to the
-sandbox.
+Set the Daraja environment explicitly and configure a persistent store. Migrate
+the store before running the example and import the SQL drivers in your host
+application. See [Deployment and operations](architecture.md#deployment-and-operations).
 
 ```go
 client, err := kp.NewClient(kp.Config{
-    // Persistence. Remove these three lines for in-memory storage.
-    Dialect:     kp.DialectSQLite,
-    DSN:         "payments.db",
-    AutoMigrate: true,
+    Production: true,
+    Dialect:    kp.DialectPostgres,
+    DSN:        os.Getenv("KP_DB_DSN"),
 
     Mpesa: &kp.MpesaConfig{
         BaseURL:        "https://sandbox.safaricom.co.ke", // or the live API URL
-        ConsumerKey:    "your-consumer-key",
-        ConsumerSecret: "your-consumer-secret",
-        ShortCode:      "174379",
-        Passkey:        "your-passkey",        // needed for STK password
-        CallbackURL:    "https://myapp.example/v1/webhooks/mpesa/stk",
+        ConsumerKey:    os.Getenv("MPESA_CONSUMER_KEY"),
+        ConsumerSecret: os.Getenv("MPESA_CONSUMER_SECRET"),
+        ShortCode:      os.Getenv("MPESA_SHORT_CODE"),
+        Passkey:        os.Getenv("MPESA_PASSKEY"),
+        CallbackURL:    "https://myapp.example/api/payments/v1/webhooks/mpesa/stk",
 
         // Only needed for B2C payouts:
-        InitiatorName:      "api-user",
-        SecurityCredential: "encrypted-credential",
-        B2CResultURL:       "https://myapp.example/v1/webhooks/mpesa/b2c",
-        B2CTimeoutURL:      "https://myapp.example/v1/webhooks/mpesa/b2c",
+        InitiatorName:      os.Getenv("MPESA_INITIATOR_NAME"),
+        SecurityCredential: os.Getenv("MPESA_SECURITY_CREDENTIAL"),
+        B2CResultURL:       "https://myapp.example/api/payments/v1/webhooks/mpesa/b2c",
+        B2CTimeoutURL:      "https://myapp.example/callbacks/mpesa/b2c-timeout",
     },
 
     // Required to accept M-Pesa webhooks over HTTP.
-    MpesaWebhookSecret: "a-long-random-secret",
+    MpesaWebhookSecret: os.Getenv("MPESA_WEBHOOK_SECRET"),
 
-    // Required for HTTP mutation endpoints unless you install your own auth.
-    APIAuthToken: "another-long-random-token",
+    // Operator credential. Use host middleware for tenant access.
+    APIAuthToken: os.Getenv("KP_API_AUTH_TOKEN"),
 })
 if err != nil {
     log.Fatal(err) // invalid config fails here, not on the first payment
@@ -217,7 +216,7 @@ defer client.Close()
 | `InitiatorName`, `SecurityCredential` | B2C payouts | Daraja B2C initiator |
 | `B2CResultURL`, `B2CTimeoutURL` | B2C payouts | Result and timeout callbacks |
 | `MpesaWebhookSecret` | HTTP webhooks | Webhooks return 503 without it |
-| `APIAuthToken` | HTTP mutation endpoints | Use `Authorization: Bearer <token>` |
+| `APIAuthToken` | Financial HTTP endpoints | Use `Authorization: Bearer <token>` or authenticated host middleware |
 
 `NewMemoryClient()` sets two local-development opt-outs
 (`AllowUnauthenticatedWebhooks` and `AllowUnauthenticatedMutations`) so examples
@@ -229,28 +228,42 @@ If you want to use the API from another language or service:
 
 ```go
 mux := http.NewServeMux()
-_, err = kp.Mount(mux, client.Hub, kp.MountOptions{Prefix: "/api/payments"})
+_, err = kp.Mount(mux, client.Hub, kp.MountOptions{
+    Prefix:          "/api/payments",
+    WebhookTenantID: "demo",
+})
 if err != nil {
     log.Fatal(err)
 }
-http.ListenAndServe("127.0.0.1:8093", mux)
+server := &http.Server{
+    Addr:              "127.0.0.1:8093",
+    Handler:           mux,
+    ReadHeaderTimeout: 5 * time.Second,
+    ReadTimeout:       15 * time.Second,
+    WriteTimeout:      45 * time.Second,
+    IdleTimeout:       60 * time.Second,
+}
+if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+    log.Fatal(err)
+}
 ```
 
 Then:
 
 ```bash
-# Mutations require the API token.
+# Financial requests require the API token.
 curl -X POST http://127.0.0.1:8093/api/payments/v1/payments/stk-push \
-  -H 'Authorization: Bearer another-long-random-token' \
+  -H "Authorization: Bearer $KP_API_AUTH_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"tenant_id":"demo","order_reference":"ORD-2","phone":"0712345678","amount_cents":10000}'
+  -d '{"tenant_id":"demo","order_reference":"ORD-2","phone":"0712345678","amount_cents":10000,"idempotency_key":"stk-ORD-2"}'
 
 # Reads require tenant_id.
-curl 'http://127.0.0.1:8093/api/payments/v1/payments?tenant_id=demo'
+curl -H "Authorization: Bearer $KP_API_AUTH_TOKEN" \
+  'http://127.0.0.1:8093/api/payments/v1/payments?tenant_id=demo'
 
 # M-Pesa webhooks require the webhook token.
 curl -X POST http://127.0.0.1:8093/api/payments/v1/webhooks/mpesa/stk \
-  -H 'X-KP-Webhook-Token: a-long-random-secret' \
+  -H "X-KP-Webhook-Token: $MPESA_WEBHOOK_SECRET" \
   -H 'Content-Type: application/json' \
   -d '{"Body":{"stkCallback":{"CheckoutRequestID":"...","ResultCode":0}}}'
 ```
@@ -268,7 +281,7 @@ curl -X POST http://127.0.0.1:8093/api/payments/v1/webhooks/mpesa/stk \
 | `"0712345678"` without normalization | Engine normalizes it for you |
 | Amount `150050` cents | Rejected: provider rails use whole shillings |
 | Amount below KES 1 or above KES 250,000 | Rejected with `ErrInvalidAmount` |
-| Duplicate idempotency key | Returns the existing payment; DB unique index prevents races |
+| Reused idempotency key | Returns the matching record or HTTP `409` for an unresolved dispatch or conflicting payment details |
 | Webhook delivered twice | `replayed: true`, no second journal |
 | Refunded payment settled by a late callback | Rejected; state cannot go backwards |
 | Missing `tenant_id` on HTTP reads | HTTP 400 |

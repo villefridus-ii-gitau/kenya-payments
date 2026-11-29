@@ -13,6 +13,11 @@ from typing import Any, Dict, List, Optional, Tuple
 # malicious peer cannot exhaust SDK memory with an endless body.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 PREDEFINED_ROUTES: Dict[str, str] = {
     "system.health": "/health",
     "system.routes": "/v1/routes",
@@ -158,6 +163,7 @@ class KenyaPaymentsClient:
         self.base_url = base_url
         self.timeout = timeout
         self.api_token = api_token
+        self._opener = urllib.request.build_opener(_NoRedirect())
 
     # -- system -----------------------------------------------------------
     def health(self) -> Dict[str, Any]:
@@ -287,7 +293,7 @@ class KenyaPaymentsClient:
         req = urllib.request.Request(
             f"{self.base_url}{path}", data=data, headers=headers, method=method,
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with self._opener.open(req, timeout=self.timeout) as resp:
             raw = resp.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError(f"response exceeds {MAX_RESPONSE_BYTES} bytes")

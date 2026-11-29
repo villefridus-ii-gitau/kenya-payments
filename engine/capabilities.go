@@ -2,9 +2,9 @@ package engine
 
 import "github.com/kenya-payments/kenya-payments/gateway"
 
-// Capabilities holds optional provider interfaces. Missing capabilities fall
-// back to the deterministic mock so a hub is always fully usable.
+// Capabilities holds optional provider interfaces and production settings.
 type Capabilities struct {
+	Production   bool
 	STKQuery     gateway.STKQueryProvider
 	C2B          gateway.C2BProvider
 	B2B          gateway.B2BProvider

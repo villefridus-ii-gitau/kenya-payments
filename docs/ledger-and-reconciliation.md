@@ -24,10 +24,13 @@ terminal.
 
 ## Kenya VAT
 
-`kp.CalculateVAT(subtotalCents, exempt)` applies 16% VAT, rounded to the nearest
-cent. Medical/VAT-exempt lines pass `exempt=true`. `kp.SplitAmount(total, feeBps)`
-divides a total into platform fee and beneficiary amounts that always add back
-to the exact cent.
+`kp.CalculateVAT(subtotalCents, exempt)` computes the 16% general rate to the
+nearest cent. Set `exempt=true` only for lines your business has classified as
+exempt. The library calculates and stores invoice records. The host handles
+eTIMS issuance and submission when required. [KRA VAT guidance](https://www.kra.go.ke/individual/filing-paying/types-of-taxes/value-added-tax)
+
+`kp.SplitAmount(total, feeBps)` divides a total into platform fee and beneficiary
+amounts that add up to the exact cent.
 
 ## Reconciliation
 

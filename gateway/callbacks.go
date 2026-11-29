@@ -209,7 +209,7 @@ func (a *AirtelCallback) Succeeded() bool {
 		return false
 	}
 	switch strings.ToUpper(strings.TrimSpace(a.Status)) {
-	case "SUCCESS", "SUCCESSFUL", "COMPLETED", "PAID", "0":
+	case "TS", "SUCCESS", "SUCCESSFUL", "COMPLETED", "PAID", "0":
 		return true
 	case "":
 		// Some Airtel status callbacks carry only resultCode.

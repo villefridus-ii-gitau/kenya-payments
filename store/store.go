@@ -20,6 +20,24 @@ type AtomicAuditAppender interface {
 	AppendAuditAtomic(ctx context.Context, entry *AuditEntry, assign func(*AuditEntry) error) error
 }
 
+// OperationReserver inserts a payment or payout before dispatch. Implementations
+// must reject duplicate IDs and idempotency keys with ErrAlreadyExists.
+type OperationReserver interface {
+	ReservePayment(context.Context, *PaymentIntent) error
+	ReservePayout(context.Context, *Payout) error
+}
+
+// AtomicTransactor runs storage-only changes as one transaction. The callback
+// can be retried and must pass its context to all store calls.
+type AtomicTransactor interface {
+	Transact(context.Context, func(context.Context) error) error
+}
+
+// JournalReferenceReader looks up one journal by its unique business reference.
+type JournalReferenceReader interface {
+	GetJournalByReference(ctx context.Context, tenantID, referenceType, referenceID string) (*JournalEntry, error)
+}
+
 // ensurePrimary rejects a SplitStore with no usable backing store, so a
 // misconfiguration yields an error instead of a nil-pointer panic.
 func (s *SplitStore) ensurePrimary() error {

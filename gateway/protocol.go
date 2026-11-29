@@ -210,21 +210,21 @@ func parseKESAmountToCents(raw string) (int64, error) {
 	if len(parts) > 2 {
 		return 0, fmt.Errorf("invalid amount %q", raw)
 	}
-	major, err := strconv.ParseInt(parts[0], 10, 64)
+	major, err := strconv.ParseUint(parts[0], 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid amount %q: %w", raw, err)
 	}
-	if major < 0 || major > math.MaxInt64/100 {
+	limit := uint64(math.MaxInt64)
+	if negative {
+		limit++
+	}
+	if major > limit/100 {
 		return 0, fmt.Errorf("invalid amount %q: out of range", raw)
 	}
-	majorCents := major * 100
-	if len(parts) == 1 {
-		if negative {
-			return -majorCents, nil
-		}
-		return majorCents, nil
+	minor := ""
+	if len(parts) == 2 {
+		minor = parts[1]
 	}
-	minor := parts[1]
 	if len(minor) > 2 {
 		return 0, fmt.Errorf("invalid amount %q: too many decimals", raw)
 	}
@@ -236,15 +236,21 @@ func parseKESAmountToCents(raw string) (int64, error) {
 	for len(minor) < 2 {
 		minor += "0"
 	}
-	cents, err := strconv.ParseInt(minor, 10, 64)
+	cents, err := strconv.ParseUint(minor, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid amount %q: %w", raw, err)
 	}
-	total := majorCents + cents
-	if negative {
-		total = -total
+	total := major*100 + cents
+	if total > limit {
+		return 0, fmt.Errorf("invalid amount %q: out of range", raw)
 	}
-	return total, nil
+	if negative {
+		if total == uint64(math.MaxInt64)+1 {
+			return math.MinInt64, nil
+		}
+		return -int64(total), nil
+	}
+	return int64(total), nil
 }
 
 // parseProviderAmount is the strict variant used for money-moving callbacks:
@@ -280,7 +286,7 @@ func jsonIntStrict(v any) (int64, error) {
 	case nil:
 		return 0, nil
 	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) || x != math.Trunc(x) || x < float64(math.MinInt64) || x > float64(math.MaxInt64) {
+		if math.IsNaN(x) || x != math.Trunc(x) || x < -0x1p63 || x >= 0x1p63 {
 			return 0, fmt.Errorf("invalid integer %v", x)
 		}
 		return int64(x), nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,33 +20,39 @@ import (
 // QuerySTKPush checks an STK prompt and settles the linked payment when the
 // provider reports ResultCode 0, without waiting for the webhook.
 func (e *Engine) QuerySTKPush(ctx context.Context, tenantID, checkoutID string) (*gateway.STKQueryResponse, error) {
+	if err := e.requireProvider(e.caps.STKQuery); err != nil {
+		return nil, err
+	}
 	tenantID, checkoutID = strings.TrimSpace(tenantID), strings.TrimSpace(checkoutID)
 	if tenantID == "" || checkoutID == "" {
 		return nil, fmt.Errorf("tenant_id and checkout_request_id are required")
+	}
+	pi, err := e.store.GetPaymentByCheckoutRequestID(ctx, checkoutID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if pi == nil && e.caps.Production || pi != nil && (pi.TenantID != tenantID || pi.Rail != store.RailMpesaSTK) {
+		return nil, store.ErrNotFound
 	}
 	res, err := e.caps.STKQuery.QuerySTKPush(ctx, checkoutID)
 	if err != nil {
 		return nil, err
 	}
-	if res.Settled {
+	if res == nil {
+		return nil, fmt.Errorf("provider returned no STK query response")
+	}
+	if res.Settled && pi != nil {
 		e.mu.Lock()
-		pi, err := e.store.GetPaymentByCheckoutRequestID(ctx, checkoutID)
-		if errors.Is(err, store.ErrNotFound) {
-			// The provider may answer a query for a prompt we never stored;
-			// report the provider result rather than failing the request.
-			err, pi = nil, nil
-		}
-		if err == nil && pi != nil {
-			// A checkout ID belongs to exactly one tenant; never settle
-			// somebody else's payment on behalf of the caller.
-			if pi.TenantID != tenantID {
-				e.mu.Unlock()
-				return nil, store.ErrNotFound
+		err = e.update(ctx, func(ctx context.Context) error {
+			current, err := e.store.GetPayment(ctx, tenantID, pi.ID)
+			if err != nil {
+				return err
 			}
-			if pi.Status == store.StatusPending || pi.Status == store.StatusCreated {
-				err = e.settlePayment(ctx, pi, firstNonBlank(pi.ExternalRef, checkoutID))
+			if current.Status == store.StatusPending || current.Status == store.StatusCreated {
+				return e.settlePayment(ctx, current, firstNonBlank(current.ExternalRef, checkoutID))
 			}
-		}
+			return nil
+		})
 		e.mu.Unlock()
 		if err != nil {
 			return nil, err
@@ -59,6 +66,9 @@ func (e *Engine) QuerySTKPush(ctx context.Context, tenantID, checkoutID string) 
 
 // RegisterC2BURLs registers Daraja C2B confirmation/validation callbacks.
 func (e *Engine) RegisterC2BURLs(ctx context.Context, req gateway.C2BRegisterRequest) (*gateway.C2BRegisterResponse, error) {
+	if err := e.requireProvider(e.caps.C2B); err != nil {
+		return nil, err
+	}
 	req.TenantID = strings.TrimSpace(req.TenantID)
 	if req.TenantID == "" {
 		return nil, fmt.Errorf("tenant_id is required")
@@ -85,6 +95,9 @@ func (e *Engine) RegisterC2BURLs(ctx context.Context, req gateway.C2BRegisterReq
 
 // SimulateC2B injects a sandbox C2B transaction.
 func (e *Engine) SimulateC2B(ctx context.Context, req gateway.C2BSimulateRequest) (*gateway.C2BSimulateResponse, error) {
+	if err := e.requireProvider(e.caps.C2B); err != nil {
+		return nil, err
+	}
 	req.TenantID = strings.TrimSpace(req.TenantID)
 	if req.TenantID == "" {
 		return nil, fmt.Errorf("tenant_id is required")
@@ -117,20 +130,26 @@ func (e *Engine) HandleC2BCallback(ctx context.Context, tenantID string, raw []b
 	if err != nil {
 		return nil, false, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	return updateWebhook(e, ctx, func(ctx context.Context) (*store.PaymentIntent, bool, error) {
+		return e.handleC2BCallback(ctx, tenantID, cb)
+	})
+}
+
+func (e *Engine) handleC2BCallback(ctx context.Context, tenantID string, cb *gateway.C2BCallback) (*store.PaymentIntent, bool, error) {
 	if tenantID == "" {
 		tenantID = "default"
 	}
 	eventKey := "mpesa_c2b::" + cb.TransactionID
-	if dup, _ := e.store.HasWebhookEvent(ctx, "mpesa_c2b", eventKey); dup {
-		pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, cb.BillRefNumber)
+	if dup, err := e.store.HasWebhookEvent(ctx, "mpesa_c2b", eventKey); err != nil {
+		return nil, false, err
+	} else if dup {
+		pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, "", store.RailMpesaC2B)
 		return pi, true, err
 	}
 	if err := money.ValidateMpesaAmount(cb.AmountCents); err != nil {
 		return nil, false, fmt.Errorf("invalid C2B callback amount: %w", err)
 	}
-	pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, cb.BillRefNumber)
+	pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, "", store.RailMpesaC2B)
 	if err != nil {
 		return nil, false, err
 	}
@@ -147,7 +166,7 @@ func (e *Engine) HandleC2BCallback(ctx context.Context, tenantID string, raw []b
 		pi = &store.PaymentIntent{
 			ID: payID, TenantID: tenantID, OrderReference: firstNonBlank(cb.BillRefNumber, cb.InvoiceNumber, cb.TransactionID),
 			Rail: store.RailMpesaC2B, Provider: "mpesa_daraja", Currency: "KES",
-			AmountCents: cb.AmountCents, CustomerPhone: phone, Status: store.StatusPending,
+			AmountCents: cb.AmountCents, CustomerPhone: phone, Status: store.StatusPending, ExternalRef: cb.TransactionID,
 			CreatedAt: now, UpdatedAt: now,
 		}
 		if err := e.store.SavePayment(ctx, pi); err != nil {
@@ -169,14 +188,18 @@ func (e *Engine) HandleB2CResult(ctx context.Context, tenantID string, raw []byt
 	if err != nil {
 		return nil, false, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	return updateWebhook(e, ctx, func(ctx context.Context) (*store.Payout, bool, error) {
+		return e.handleB2CResult(ctx, tenantID, result)
+	})
+}
+
+func (e *Engine) handleB2CResult(ctx context.Context, tenantID string, result *gateway.ResultCallback) (*store.Payout, bool, error) {
 	if tenantID == "" {
 		tenantID = "default"
 	}
 	eventKey := "mpesa_b2c_result::" + firstNonBlank(result.OriginatorConversationID, result.ConversationID, result.TransactionID)
-	if dup, _ := e.store.HasWebhookEvent(ctx, "mpesa_b2c_result", eventKey); dup {
-		return nil, true, nil
+	if dup, err := e.store.HasWebhookEvent(ctx, "mpesa_b2c_result", eventKey); err != nil || dup {
+		return nil, dup, err
 	}
 	list, err := e.store.ListPayouts(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
@@ -184,13 +207,18 @@ func (e *Engine) HandleB2CResult(ctx context.Context, tenantID string, raw []byt
 	}
 	var found *store.Payout
 	for _, p := range list {
-		if p.OriginatorConversationID == result.OriginatorConversationID || p.ExternalRef == result.ConversationID {
+		matchOriginator := result.OriginatorConversationID != "" && p.OriginatorConversationID == result.OriginatorConversationID
+		matchConversation := result.ConversationID != "" && p.ExternalRef == result.ConversationID
+		if p.Rail == store.RailMpesaSTK && (matchOriginator || matchConversation) {
 			found = p
 			break
 		}
 	}
 	if found == nil {
 		return nil, false, store.ErrNotFound
+	}
+	if found.Status == store.StatusFailed || found.Status == store.StatusSucceeded && !result.Succeeded() {
+		return found, true, nil
 	}
 	now := time.Now().UTC()
 	if result.Succeeded() {
@@ -199,15 +227,13 @@ func (e *Engine) HandleB2CResult(ctx context.Context, tenantID string, raw []byt
 		found.Status, found.Reason = store.StatusFailed, result.ResultDesc
 		found.CompletedAt = nil
 	}
-	if err := e.store.SavePayout(ctx, found); err != nil {
-		return nil, false, err
-	}
-	// Record the event only after the payout transition is durable: an early
-	// record would make the retry look like a replay and strand the payout.
-	if err := e.saveWebhookEvent(ctx, tenantID, "mpesa_b2c_result", eventKey); err != nil {
+	if err := e.savePayoutResult(ctx, found); err != nil {
 		return nil, false, err
 	}
 	if err := e.log(ctx, tenantID, "payout.b2c.result", "payout", found.ID, map[string]any{"result_code": result.ResultCode}); err != nil {
+		return nil, false, err
+	}
+	if err := e.saveWebhookEvent(ctx, tenantID, "mpesa_b2c_result", eventKey); err != nil {
 		return nil, false, err
 	}
 	return found, false, nil
@@ -219,16 +245,20 @@ func (e *Engine) HandleReversalResult(ctx context.Context, tenantID string, raw 
 	if err != nil {
 		return nil, false, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	return updateWebhook(e, ctx, func(ctx context.Context) (*store.PaymentIntent, bool, error) {
+		return e.handleReversalResult(ctx, tenantID, result)
+	})
+}
+
+func (e *Engine) handleReversalResult(ctx context.Context, tenantID string, result *gateway.ResultCallback) (*store.PaymentIntent, bool, error) {
 	if tenantID == "" {
 		tenantID = "default"
 	}
 	eventKey := "mpesa_reversal::" + firstNonBlank(result.TransactionID, result.ConversationID)
-	if dup, _ := e.store.HasWebhookEvent(ctx, "mpesa_reversal", eventKey); dup {
-		return nil, true, nil
+	if dup, err := e.store.HasWebhookEvent(ctx, "mpesa_reversal", eventKey); err != nil || dup {
+		return nil, dup, err
 	}
-	pi, err := e.findPaymentByRef(ctx, tenantID, result.TransactionID, "")
+	pi, err := e.findPaymentByRef(ctx, tenantID, result.TransactionID, "", store.RailMpesaSTK, store.RailMpesaC2B)
 	if err != nil || pi == nil {
 		return nil, false, store.ErrNotFound
 	}
@@ -249,6 +279,9 @@ func (e *Engine) HandleReversalResult(ctx context.Context, tenantID string, raw 
 
 // ReversePayment initiates and books a full or partial M-Pesa reversal.
 func (e *Engine) ReversePayment(ctx context.Context, req gateway.ReversalRequest) (*store.PaymentIntent, error) {
+	if err := e.requireProvider(e.caps.Reversal); err != nil {
+		return nil, err
+	}
 	req.TenantID, req.TransactionID = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.TransactionID)
 	if req.TenantID == "" || req.TransactionID == "" {
 		return nil, fmt.Errorf("tenant_id and transaction_id are required")
@@ -260,7 +293,7 @@ func (e *Engine) ReversePayment(ctx context.Context, req gateway.ReversalRequest
 	req.ReversalType = revType
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	pi, err := e.findPaymentByRef(ctx, req.TenantID, req.TransactionID, "")
+	pi, err := e.findPaymentByRef(ctx, req.TenantID, req.TransactionID, "", store.RailMpesaSTK, store.RailMpesaC2B)
 	if err != nil || pi == nil {
 		return nil, store.ErrNotFound
 	}
@@ -292,6 +325,9 @@ func (e *Engine) ReversePayment(ctx context.Context, req gateway.ReversalRequest
 
 // InitiateB2B posts an M-Pesa business-to-business transfer and its journal.
 func (e *Engine) InitiateB2B(ctx context.Context, req gateway.B2BRequest) (*gateway.B2BResponse, error) {
+	if err := e.requireProvider(e.caps.B2B); err != nil {
+		return nil, err
+	}
 	if req.TenantID == "" || req.RecipientShortCode == "" {
 		return nil, fmt.Errorf("tenant_id and recipient_short_code are required")
 	}
@@ -326,6 +362,9 @@ func (e *Engine) InitiateB2B(ctx context.Context, req gateway.B2BRequest) (*gate
 
 // TransactionStatus queries an M-Pesa transaction.
 func (e *Engine) TransactionStatus(ctx context.Context, req gateway.TransactionStatusRequest) (*gateway.TransactionStatusResponse, error) {
+	if err := e.requireProvider(e.caps.Status); err != nil {
+		return nil, err
+	}
 	if req.TenantID == "" || req.TransactionID == "" {
 		return nil, fmt.Errorf("tenant_id and transaction_id are required")
 	}
@@ -341,6 +380,9 @@ func (e *Engine) TransactionStatus(ctx context.Context, req gateway.TransactionS
 
 // AccountBalance queries the M-Pesa working account balance.
 func (e *Engine) AccountBalance(ctx context.Context, req gateway.AccountBalanceRequest) (*gateway.AccountBalanceResponse, error) {
+	if err := e.requireProvider(e.caps.Balance); err != nil {
+		return nil, err
+	}
 	if req.TenantID == "" {
 		return nil, fmt.Errorf("tenant_id is required")
 	}
@@ -360,6 +402,12 @@ func (e *Engine) AccountBalance(ctx context.Context, req gateway.AccountBalanceR
 
 // InitiateAirtelPayout disburses funds via Airtel Money and books the journal.
 func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPayoutRequest) (*store.Payout, error) {
+	if err := e.requireProvider(e.caps.Disbursement); err != nil {
+		return nil, err
+	}
+	if err := e.requireIdempotencyKey(req.IdempotencyKey); err != nil {
+		return nil, err
+	}
 	req.TenantID, req.RecipientID = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.RecipientID)
 	if req.TenantID == "" || req.RecipientID == "" {
 		return nil, fmt.Errorf("tenant_id and recipient_id are required")
@@ -374,72 +422,47 @@ func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPay
 	if err != nil {
 		return nil, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if req.IdempotencyKey != "" {
-		ex, err := e.store.GetPayoutByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, err
-		}
-		if ex != nil {
-			return ex, nil
-		}
-	}
-	res, err := e.caps.Disbursement.Disburse(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
-	status, err := store.NormalizeStatus(res.Status)
-	if err != nil {
-		return nil, err
-	}
-	if status == "" {
-		status = store.StatusSucceeded
-	}
-	payoutID := firstNonBlank(req.PayoutID, res.ReferenceID)
-	if payoutID == "" {
-		payoutID, err = randID("po")
+	req.PayoutID = strings.TrimSpace(req.PayoutID)
+	if req.PayoutID == "" {
+		req.PayoutID, err = randID("po")
 		if err != nil {
 			return nil, err
 		}
 	}
 	po := &store.Payout{
-		ID: payoutID, TenantID: req.TenantID,
-		IdempotencyKey: req.IdempotencyKey,
-		RecipientID:    req.RecipientID, RecipientPhone: phone,
-		SourceAccount: firstNonBlank(req.SourceAccount, "airtel_float"),
-		Currency:      "KES", AmountCents: req.AmountCents, Rail: store.RailAirtelMoney,
-		Provider: "airtel_money_ke", ExternalRef: res.TransactionID,
-		Status: status, Reason: req.Remarks, CreatedAt: now,
+		ID: req.PayoutID, TenantID: req.TenantID, IdempotencyKey: req.IdempotencyKey,
+		RecipientID: req.RecipientID, RecipientPhone: phone,
+		SourceAccount: firstNonBlank(req.SourceAccount, "airtel_float"), Currency: "KES",
+		AmountCents: req.AmountCents, Rail: store.RailAirtelMoney, Provider: "airtel_money_ke",
+		Status: store.StatusCreated, Reason: req.Remarks, CreatedAt: time.Now().UTC(),
 	}
-	if status == store.StatusSucceeded {
-		po.CompletedAt = &now
+	unlock := e.dispatchLock()
+	defer unlock()
+	if existing, err := e.preparePayout(ctx, po); err != nil || existing != nil {
+		return existing, err
 	}
-	po, err = e.savePayoutIdempotent(ctx, req.TenantID, req.IdempotencyKey, po)
+	res, err := e.caps.Disbursement.Disburse(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, e.dispatchError(po.ID, true, err)
 	}
-	if err := e.postJournalIdempotent(ctx, req.TenantID, "payout", po.ID, "Airtel payout", []store.LedgerLine{
-		{Account: po.SourceAccount, Currency: "KES", DebitCents: po.AmountCents},
-		{Account: "airtel_money_float", Currency: "KES", CreditCents: po.AmountCents},
-	}); err != nil {
-		return nil, err
+	if res == nil {
+		return nil, fmt.Errorf("provider returned no payout response")
 	}
-	if err := e.log(ctx, req.TenantID, "airtel.payout.sent", "payout", po.ID, map[string]any{"amount_cents": po.AmountCents}); err != nil {
-		return nil, err
-	}
-	return po, nil
+	po.ExternalRef = res.TransactionID
+	return e.completePayoutDispatch(ctx, po, res.Status, "airtel.payout.sent")
 }
 
 // RefundAirtel reverses an Airtel Money collection and books the reversal.
 func (e *Engine) RefundAirtel(ctx context.Context, req gateway.AirtelRefundRequest) (*store.PaymentIntent, error) {
+	if err := e.requireProvider(e.caps.Refund); err != nil {
+		return nil, err
+	}
 	if req.TenantID == "" || req.OriginalTransactionID == "" {
 		return nil, fmt.Errorf("tenant_id and original_transaction_id are required")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	pi, err := e.findPaymentByRef(ctx, req.TenantID, req.OriginalTransactionID, "")
+	pi, err := e.findPaymentByRef(ctx, req.TenantID, req.OriginalTransactionID, "", store.RailAirtelMoney)
 	if err != nil || pi == nil {
 		return nil, store.ErrNotFound
 	}
@@ -483,19 +506,35 @@ func (e *Engine) HandleAirtelCallback(ctx context.Context, tenantID string, raw 
 	if err != nil {
 		return nil, false, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	return updateWebhook(e, ctx, func(ctx context.Context) (*store.PaymentIntent, bool, error) {
+		return e.handleAirtelCallback(ctx, tenantID, cb)
+	})
+}
+
+func (e *Engine) handleAirtelCallback(ctx context.Context, tenantID string, cb *gateway.AirtelCallback) (*store.PaymentIntent, bool, error) {
 	if tenantID == "" {
 		tenantID = "default"
 	}
 	eventKey := "airtel_callback::" + firstNonBlank(cb.TransactionID, cb.ReferenceID)
-	if dup, _ := e.store.HasWebhookEvent(ctx, "airtel", eventKey); dup {
-		pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, "")
-		return pi, true, err
+	pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, firstNonBlank(cb.ReferenceID, cb.TransactionID), store.RailAirtelMoney)
+	if err != nil {
+		return nil, false, err
 	}
-	pi, err := e.findPaymentByRef(ctx, tenantID, cb.TransactionID, firstNonBlank(cb.ReferenceID, cb.TransactionID))
-	if err != nil || pi == nil {
+	if pi == nil {
 		return nil, false, store.ErrNotFound
+	}
+	if dup, err := e.store.HasWebhookEvent(ctx, "airtel", eventKey); err != nil || dup {
+		return pi, dup, err
+	}
+	if pi.Status != store.StatusCreated && pi.Status != store.StatusPending {
+		return pi, true, nil
+	}
+	if !strings.EqualFold(pi.Currency, cb.Currency) {
+		return nil, false, fmt.Errorf("callback currency does not match the payment currency")
+	}
+	switch strings.ToUpper(strings.TrimSpace(cb.Status)) {
+	case "TIP", "PENDING", "PROCESSING", "IN_PROGRESS", "IN PROGRESS":
+		return pi, false, nil
 	}
 	if !cb.Succeeded() {
 		pi.Status, pi.FailureReason = store.StatusFailed, firstNonBlank(cb.ResultDesc, cb.Status)
@@ -517,7 +556,7 @@ func (e *Engine) HandleAirtelCallback(ctx context.Context, tenantID string, raw 
 		if err := e.store.SavePayment(ctx, pi); err != nil {
 			return nil, false, err
 		}
-		return nil, false, fmt.Errorf("%s", pi.FailureReason)
+		return nil, false, fmt.Errorf("%w: callback %d cents, stored %d cents", money.ErrAmountMismatch, cb.AmountCents, pi.AmountCents)
 	}
 	if err := e.settlePayment(ctx, pi, cb.TransactionID); err != nil {
 		return nil, false, err
@@ -530,6 +569,9 @@ func (e *Engine) HandleAirtelCallback(ctx context.Context, tenantID string, raw 
 
 // QueryAirtelTransaction returns Airtel transaction state.
 func (e *Engine) QueryAirtelTransaction(ctx context.Context, tenantID, msisdn, transactionID string) (*gateway.AirtelTransactionStatus, error) {
+	if err := e.requireProvider(e.caps.AirtelTx); err != nil {
+		return nil, err
+	}
 	if tenantID == "" {
 		return nil, fmt.Errorf("tenant_id is required")
 	}
@@ -545,6 +587,9 @@ func (e *Engine) QueryAirtelTransaction(ctx context.Context, tenantID, msisdn, t
 
 // QueryAirtelBalance returns an Airtel wallet balance.
 func (e *Engine) QueryAirtelBalance(ctx context.Context, tenantID, msisdn string) (*gateway.AirtelBalanceResponse, error) {
+	if err := e.requireProvider(e.caps.AirtelTx); err != nil {
+		return nil, err
+	}
 	if tenantID == "" {
 		return nil, fmt.Errorf("tenant_id is required")
 	}
@@ -577,6 +622,9 @@ func (e *Engine) settlePayment(ctx context.Context, pi *store.PaymentIntent, rec
 	if err := e.validateInvoiceCapacity(ctx, pi); err != nil {
 		return err
 	}
+	if receipt != "" {
+		pi.ExternalRef = receipt
+	}
 	// Post the ledger and invoice updates before marking the payment
 	// succeeded: a failed side effect must leave the payment retryable.
 	if err := e.postSettlementLedger(ctx, pi); err != nil {
@@ -586,9 +634,6 @@ func (e *Engine) settlePayment(ctx context.Context, pi *store.PaymentIntent, rec
 		return err
 	}
 	now := time.Now().UTC()
-	if receipt != "" {
-		pi.ExternalRef = receipt
-	}
 	pi.PaidAt, pi.UpdatedAt = &now, now
 	if err := e.log(ctx, pi.TenantID, "payment.settled", "payment", pi.ID, map[string]any{"receipt": pi.ExternalRef, "amount_cents": pi.AmountCents}); err != nil {
 		return err
@@ -637,16 +682,21 @@ func (e *Engine) reversePayment(ctx context.Context, pi *store.PaymentIntent, am
 	return e.store.SavePayment(ctx, pi)
 }
 
-func (e *Engine) findPaymentByRef(ctx context.Context, tenantID, externalRef, altRef string) (*store.PaymentIntent, error) {
+func (e *Engine) findPaymentByRef(ctx context.Context, tenantID, externalRef, altRef string, rails ...store.PaymentRail) (*store.PaymentIntent, error) {
 	list, err := e.store.ListPayments(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range list {
+		if p == nil || !slices.Contains(rails, p.Rail) {
+			continue
+		}
 		// Only provider-assigned / caller-visible payment identifiers may
 		// match a callback. Idempotency keys are private to the caller and must
 		// never let a webhook settle an unrelated payment.
-		if (externalRef != "" && p.ExternalRef == externalRef) || (altRef != "" && (p.OrderReference == altRef || p.CheckoutRequestID == altRef)) {
+		matchExternal := externalRef != "" && (p.ExternalRef == externalRef || altRef != "" && p.Rail == store.RailAirtelMoney && p.ID == externalRef)
+		matchAlternate := altRef != "" && (p.CheckoutRequestID == altRef || !e.caps.Production && p.OrderReference == altRef)
+		if matchExternal || matchAlternate {
 			return p, nil
 		}
 	}

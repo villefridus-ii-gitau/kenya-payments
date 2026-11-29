@@ -13,8 +13,9 @@ import (
 )
 
 var (
-	recordMu    sync.Mutex
-	recordedSQL []string
+	recordMu     sync.Mutex
+	registerMock sync.Once
+	recordedSQL  []string
 )
 
 type mockDriver struct{}
@@ -45,12 +46,15 @@ func (mockResult) Commit() error                { return nil }
 func (mockResult) Rollback() error              { return nil }
 
 func TestDialectSpecificUpsertExecutesAtomicStatement(t *testing.T) {
+	registerMock.Do(func() {
+		stdsql.Register("kp_mock_sqlserver", mockDriver{})
+		stdsql.Register("kp_mock_oracle", mockDriver{})
+	})
 	for _, dialect := range []Dialect{DialectSQLServer, DialectOracle} {
 		recordMu.Lock()
 		recordedSQL = nil
 		recordMu.Unlock()
 		driverName := "kp_mock_" + string(dialect)
-		stdsql.Register(driverName, mockDriver{})
 		db, err := stdsql.Open(driverName, "")
 		if err != nil {
 			t.Fatal(err)

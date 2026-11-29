@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"time"
 )
@@ -18,22 +19,37 @@ const maxProviderResponseBytes = 1 << 20 // 1 MiB
 const maxErrorBodyBytes = 4 << 10 // 4 KiB
 
 // newHTTPClient returns a client with a hard timeout and TLS 1.2 as the minimum
-// negotiated version. It does not depend on CGO or on any platform-specific
-// certificate store configuration.
+// negotiated version. Provider requests never follow redirects.
 func newHTTPClient(timeout time.Duration) *http.Client {
-	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = base.Clone()
+	transport := &http.Transport{
+		Proxy:                  http.ProxyFromEnvironment,
+		DialContext:            (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:      true,
+		MaxIdleConns:           100,
+		MaxIdleConnsPerHost:    10,
+		IdleConnTimeout:        90 * time.Second,
+		TLSHandshakeTimeout:    5 * time.Second,
+		ExpectContinueTimeout:  time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
 	}
-	// Applications commonly replace http.DefaultTransport with an instrumented
-	// RoundTripper; never panic just because it is no longer *http.Transport.
-	if transport.TLSClientConfig == nil {
-		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	} else if transport.TLSClientConfig.MinVersion < tls.VersionTLS12 {
-		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-		transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     providerTransport{transport},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &http.Client{Timeout: timeout, Transport: transport}
+}
+
+type providerTransport struct{ *http.Transport }
+
+func (t providerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !validProviderURL(req.URL) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, fmt.Errorf("provider requests require HTTPS or a loopback HTTP URL")
+	}
+	return t.Transport.RoundTrip(req)
 }
 
 // readProviderResponse reads at most maxProviderResponseBytes+1 bytes so an
@@ -51,10 +67,7 @@ func readProviderResponse(body io.Reader) ([]byte, error) {
 
 // errorBody truncates untrusted provider text before it is placed in an error.
 func errorBody(raw []byte) string {
-	if len(raw) > maxErrorBodyBytes {
-		return string(raw[:maxErrorBodyBytes]) + "...[truncated]"
-	}
-	return string(raw)
+	return sanitizeErrorText(string(raw))
 }
 
 // VerifySharedSecret compares a webhook shared token in constant time. An

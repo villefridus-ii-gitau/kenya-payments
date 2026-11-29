@@ -2,11 +2,16 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/kenya-payments/kenya-payments/audit"
+	"github.com/kenya-payments/kenya-payments/gateway"
 	"github.com/kenya-payments/kenya-payments/store"
 	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
 	_ "github.com/kenya-payments/kenya-payments/store/sql/drivers"
@@ -174,8 +179,9 @@ func TestConcurrentEnginesShareIdempotencyAcrossSQLStores(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e1 := New(st1, nil, nil, nil, nil, nil)
-	e2 := New(st2, nil, nil, nil, nil, nil)
+	provider := &countingSTK{STKProvider: gateway.NewMockGateway()}
+	e1 := New(st1, nil, nil, provider, nil, nil)
+	e2 := New(st2, nil, nil, provider, nil, nil)
 	req := STKPushRequest{
 		TenantID: "t", OrderReference: "ORD-CONCURRENT", Phone: "0712345678",
 		AmountCents: 100000, IdempotencyKey: "shared-key",
@@ -207,8 +213,89 @@ func TestConcurrentEnginesShareIdempotencyAcrossSQLStores(t *testing.T) {
 	if results[0].id != results[1].id {
 		t.Fatalf("two payments persisted for one idempotency key: %s != %s", results[0].id, results[1].id)
 	}
+	if got := provider.calls.Load(); got != 1 {
+		t.Fatalf("provider called %d times for one idempotency key", got)
+	}
 	payments, err := st1.ListPayments(ctx, store.Filter{TenantID: "t"})
 	if err != nil || len(payments) != 1 {
 		t.Fatalf("expected one payment, got %d err=%v", len(payments), err)
+	}
+}
+
+type countingSTK struct {
+	gateway.STKProvider
+	calls atomic.Int64
+}
+
+func (p *countingSTK) InitiateSTKPush(ctx context.Context, req gateway.STKRequest) (*gateway.STKResponse, error) {
+	p.calls.Add(1)
+	return p.STKProvider.InitiateSTKPush(ctx, req)
+}
+
+func TestSettlementRollsBackInvoiceJournalAndAudit(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "rollback.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	st, err := sqlstore.NewFromStdDB(db, sqlstore.Options{Dialect: sqlstore.DialectSQLite})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e := New(st, nil, audit.NewLogger(st), nil, nil, nil)
+	in, err := e.CreateInvoice(ctx, CreateInvoiceRequest{
+		TenantID: "tenant", CustomerID: "customer", CustomerName: "Test Customer",
+		Lines: []store.InvoiceLine{{Description: "Item", Quantity: 1, UnitPriceCents: 10000, VATExempt: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+		TenantID: "tenant", InvoiceID: in.ID, OrderReference: "order", Phone: "0712345678", AmountCents: 10000,
+		PlatformFeeBps: 10000, IdempotencyKey: "settlement-test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER fail_settlement BEFORE UPDATE ON kp_payments
+		BEGIN SELECT RAISE(FAIL, 'test storage failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	callback, err := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+		"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{
+			{"Name": "Amount", "Value": 100}, {"Name": "MpesaReceiptNumber", "Value": "TEST-RECEIPT"},
+		}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, callback); err == nil {
+		t.Fatal("expected the injected storage failure")
+	}
+	invoice, err := st.GetInvoice(ctx, "tenant", in.ID)
+	if err != nil || invoice.PaidCents != 0 {
+		t.Fatalf("invoice changed after rollback: %+v, %v", invoice, err)
+	}
+	if _, err := st.GetJournalByReference(ctx, "tenant", "payment", pi.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("settlement journal exists after rollback: %v", err)
+	}
+	last, err := st.LastAudit(ctx, "tenant")
+	if err != nil || last.Action != "payment.stk.initiated" {
+		t.Fatalf("audit advanced after rollback: %+v, %v", last, err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER fail_settlement`); err != nil {
+		t.Fatal(err)
+	}
+	if paid, replayed, err := e.HandleMpesaSTKCallback(ctx, callback); err != nil || replayed || paid.Status != store.StatusSucceeded {
+		t.Fatalf("retry did not settle: %+v, replayed=%v, %v", paid, replayed, err)
+	}
+	invoice, err = st.GetInvoice(ctx, "tenant", in.ID)
+	if err != nil || invoice.PaidCents != pi.AmountCents {
+		t.Fatalf("invoice amount after retry: %+v, %v", invoice, err)
 	}
 }

@@ -1,7 +1,7 @@
 # SDKs
 
-All SDKs talk to the same HTTP API created by `kp.Mount(...)`. If you are using
-Go directly, import the module root — it is the recommended client.
+Python and TypeScript use the HTTP API created by `kp.Mount(...)`. Go code can
+import the module root and call the engine directly through `Client`.
 
 ## Go (recommended)
 
@@ -36,7 +36,7 @@ from kenya_payments import KenyaPaymentsClient, kes_to_cents
 
 client = KenyaPaymentsClient(
     "http://127.0.0.1:8093/api/payments",
-    api_token="my-admin-token",  # needed for POST endpoints
+    api_token="my-admin-token",  # required for financial endpoints
 )
 client.health()
 
@@ -45,6 +45,7 @@ client.stk_push({
     "order_reference": "ORD-1",
     "phone": "0712345678",
     "amount_cents": kes_to_cents(1500),
+    "idempotency_key": "stk-ORD-1",
 })
 ```
 
@@ -55,9 +56,7 @@ all M-Pesa/Airtel rails and audit).
 
 ## TypeScript
 
-```bash
-cd sdk/typescript && npm install
-```
+Use Node.js 24 for the example and test suite. The SDK has no npm dependencies.
 
 ```typescript
 import { KenyaPaymentsClient, kesToCents } from './index.ts';
@@ -65,7 +64,7 @@ import { KenyaPaymentsClient, kesToCents } from './index.ts';
 const client = new KenyaPaymentsClient(
   'http://127.0.0.1:8093/api/payments',
   15000,
-  'my-admin-token', // needed for POST endpoints
+  'my-admin-token', // required for financial endpoints
 );
 await client.health();
 await client.stkPush({
@@ -73,6 +72,7 @@ await client.stkPush({
   order_reference: 'ORD-1',
   phone: '0712345678',
   amount_cents: kesToCents(1500),
+  idempotency_key: 'stk-ORD-1',
 });
 ```
 
@@ -81,8 +81,6 @@ Helpers: `kesToCents`, `centsToKes`, `calculateKenyaVat`, `normalizeProvider`,
 
 ## Authentication for non-Go clients
 
-When calling the mounted API from Python/TypeScript, remember:
-
-- Send `Authorization: Bearer <APIAuthToken>` on `POST` endpoints.
-- Always pass `tenant_id` on `GET` endpoints.
-- Provider webhooks are verified by their own secrets, not the API token.
+Supply a bearer token for financial reads and writes and include the tenant
+identifier. Use HTTPS outside local development. Both clients reject redirects.
+Provider webhooks use separate authentication credentials.

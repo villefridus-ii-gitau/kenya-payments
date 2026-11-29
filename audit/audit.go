@@ -44,18 +44,6 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 	if l == nil || l.store == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	last, err := l.store.LastAudit(ctx, ev.TenantID)
-	if err != nil {
-		return nil, err
-	}
-	var seq int64 = 1
-	prevHash := "GENESIS"
-	if last != nil {
-		seq = last.Sequence + 1
-		prevHash = last.EntryHash
-	}
 	outcome := ev.Outcome
 	if outcome == "" {
 		outcome = "ok"
@@ -65,10 +53,10 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 		return nil, err
 	}
 	entry := &store.AuditEntry{
-		Sequence: seq, ID: id, TenantID: ev.TenantID,
+		ID: id, TenantID: ev.TenantID,
 		Timestamp: time.Now().UTC(), ActorID: ev.ActorID, Action: ev.Action,
 		ResourceType: ev.ResourceType, ResourceID: ev.ResourceID, Outcome: outcome,
-		PrevHash: prevHash, RedactedDetails: redaction.RedactMap(ev.Details),
+		RedactedDetails: redaction.RedactMap(ev.Details),
 	}
 	if atomic, ok := l.store.(store.AtomicAuditAppender); ok {
 		// The store assigns the sequence and previous hash inside its own
@@ -81,6 +69,16 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 			return nil, fmt.Errorf("append audit entry: %w", err)
 		}
 		return entry, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	last, err := l.store.LastAudit(ctx, ev.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	entry.Sequence, entry.PrevHash = 1, "GENESIS"
+	if last != nil {
+		entry.Sequence, entry.PrevHash = last.Sequence+1, last.EntryHash
 	}
 	entry.EntryHash = hashEntry(entry)
 	if err := l.store.AppendAudit(ctx, entry); err != nil {

@@ -84,7 +84,7 @@ func (m *MpesaDaraja) getOAuthToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("Daraja OAuth HTTP %d: %s", resp.StatusCode, errorBody(raw))
+		return "", parseProviderError("mpesa", "oauth", resp.StatusCode, raw)
 	}
 	var out struct {
 		AccessToken string `json:"access_token"`
@@ -159,7 +159,7 @@ func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Daraja STK HTTP %d: %s", resp.StatusCode, errorBody(raw))
+		return nil, parseProviderError("mpesa", "stk", resp.StatusCode, raw)
 	}
 	var out struct {
 		MerchantRequestID   string `json:"MerchantRequestID"`
@@ -235,7 +235,7 @@ func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Daraja B2C HTTP %d: %s", resp.StatusCode, errorBody(raw))
+		return nil, parseProviderError("mpesa", "b2c", resp.StatusCode, raw)
 	}
 	var out struct {
 		ConversationID           string `json:"ConversationID"`
@@ -300,6 +300,9 @@ func ParseSTKCallback(raw []byte) (*ParsedSTKCallback, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid ResultCode in stkCallback: %w", err)
 	}
+	if int64(int(code)) != code {
+		return nil, fmt.Errorf("ResultCode in stkCallback is out of range")
+	}
 	out := &ParsedSTKCallback{
 		MerchantRequestID: cb.MerchantRequestID,
 		CheckoutRequestID: cb.CheckoutRequestID,
@@ -310,9 +313,11 @@ func ParseSTKCallback(raw []byte) (*ParsedSTKCallback, error) {
 		value := jsonAmountString(it.Value)
 		switch {
 		case strings.EqualFold(it.Name, "Amount"):
-			if v, parseErr := strconv.ParseFloat(value, 64); parseErr == nil {
-				out.AmountKES = v
+			amount, parseErr := strconv.ParseFloat(value, 64)
+			if parseErr != nil || amount <= 0 {
+				return nil, fmt.Errorf("invalid Amount in stkCallback")
 			}
+			out.AmountKES = amount
 		case strings.EqualFold(it.Name, "MpesaReceiptNumber"):
 			out.MpesaReceipt = value
 		case strings.EqualFold(it.Name, "PhoneNumber"):

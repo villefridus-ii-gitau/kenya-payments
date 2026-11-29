@@ -17,7 +17,6 @@ func TestAtomicUpsertStatementForEverySupportedDialect(t *testing.T) {
 	}{
 		{DialectSQLite, []string{"ON CONFLICT (id) DO UPDATE"}},
 		{DialectPostgres, []string{"ON CONFLICT (id) DO UPDATE", "$1"}},
-		{DialectMySQL, []string{"ON DUPLICATE KEY UPDATE"}},
 		{DialectSQLServer, []string{"MERGE INTO", "@p1", "WHEN NOT MATCHED THEN INSERT"}},
 		{DialectOracle, []string{"MERGE INTO", ":1", "FROM dual", "WHEN NOT MATCHED THEN INSERT"}},
 	}

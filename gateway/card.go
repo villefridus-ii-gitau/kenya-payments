@@ -64,7 +64,7 @@ func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest)
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Card gateway HTTP %d: %s", resp.StatusCode, errorBody(raw))
+		return nil, parseProviderError("card", "checkout", resp.StatusCode, raw)
 	}
 	var out struct {
 		AuthorizationURL string `json:"authorization_url"`

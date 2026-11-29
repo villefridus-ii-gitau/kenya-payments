@@ -70,7 +70,9 @@ func (r *VerificationReport) FormatText() string {
 }
 
 type Options struct {
-	BaseURL    string
+	// BaseURL runs read-only HTTP checks against a running server.
+	BaseURL string
+	// Handler runs the full suite and must use mock providers and disposable data.
 	Handler    http.Handler
 	Hub        *payments.PaymentHub
 	TenantID   string
@@ -82,24 +84,37 @@ type Runner struct {
 }
 
 func NewRunner(opts Options) *Runner {
+	opts.BaseURL = strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
 	if opts.TenantID == "" {
 		opts.TenantID = "verify-pay"
 	}
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 15 * time.Second}
+		opts.HTTPClient = &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	return &Runner{opts: opts}
 }
 
+// RunMock exercises HTTP and financial flows with an isolated in-memory hub.
+// inspectedHub, if given, is used only for SQL table discovery.
+func RunMock(ctx context.Context, tenantID string, inspectedHub *payments.PaymentHub, handler func(*payments.PaymentHub) http.Handler) (*VerificationReport, error) {
+	hub, err := payments.New(payments.Config{AllowUnauthenticatedMutations: true, AllowUnauthenticatedWebhooks: true})
+	if err != nil {
+		return nil, err
+	}
+	defer hub.Close()
+	if inspectedHub == nil {
+		inspectedHub = hub
+	}
+	return NewRunner(Options{Handler: handler(hub), Hub: inspectedHub, TenantID: tenantID}).RunAll(ctx)
+}
+
 func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
-	baseURL := strings.TrimRight(r.opts.BaseURL, "/")
-	if baseURL == "" {
-		if r.opts.Handler == nil {
-			return nil, fmt.Errorf("verify.Runner requires BaseURL or Handler")
-		}
-		srv := httptest.NewServer(r.opts.Handler)
-		defer srv.Close()
-		baseURL = srv.URL
+	baseURL := r.opts.BaseURL
+	if baseURL == "" && r.opts.Handler == nil {
+		return nil, fmt.Errorf("verify.Runner requires BaseURL or Handler")
 	}
 
 	rep := &VerificationReport{TenantID: r.opts.TenantID, Passed: true}
@@ -143,6 +158,9 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 		err = fmt.Errorf("expected 404 suggesting %s, got %d (%s)", routes.PathPayments, code, string(body))
 	}
 	record("Smart 404 route typo suggestion", err, "/v1/paymnts -> "+routes.PathPayments)
+	if baseURL != "" {
+		return rep, nil
+	}
 
 	// 3. CBK M-Pesa single tx ceiling (> KES 250,000 blocked with 422)
 	code, _, err = r.call(ctx, http.MethodPost, baseURL+routes.PathPaymentsSTK, map[string]any{
@@ -303,12 +321,26 @@ func (r *Runner) call(ctx context.Context, method, endpoint string, payload any)
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := r.opts.HTTPClient.Do(req)
-	if err != nil {
-		return 0, nil, err
+	var resp *http.Response
+	if r.opts.BaseURL == "" {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		rec := httptest.NewRecorder()
+		r.opts.Handler.ServeHTTP(rec, req)
+		resp = rec.Result()
+	} else {
+		resp, err = r.opts.HTTPClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	const maxResponseBytes = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if len(raw) > maxResponseBytes {
+		return resp.StatusCode, nil, fmt.Errorf("verification response exceeds %d bytes", maxResponseBytes)
+	}
 	return resp.StatusCode, raw, err
 }
 

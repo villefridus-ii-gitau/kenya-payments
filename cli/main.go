@@ -3,11 +3,16 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/kenya-payments/kenya-payments/api"
@@ -101,12 +106,19 @@ func main() {
 		tenant := fs.String("tenant", "cli-verify", "Tenant ID")
 		asJSON := fs.Bool("json", false, "Print JSON")
 		parseFlags(fs, os.Args[2:])
-		h := openHub(*dialect, *dsn, *prefix, "")
+		var h *payments.PaymentHub
+		if *dsn != "" || *dialect != "sqlite" {
+			h = openHubWithMigration(*dialect, *dsn, *prefix, "", false)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		rep, err := verify.NewRunner(verify.Options{
-			BaseURL: *baseURL, Handler: api.NewServer(h), Hub: h, TenantID: *tenant,
-		}).RunAll(ctx)
+		var rep *verify.VerificationReport
+		var err error
+		if *baseURL != "" {
+			rep, err = verify.NewRunner(verify.Options{BaseURL: *baseURL, Hub: h, TenantID: *tenant}).RunAll(ctx)
+		} else {
+			rep, err = verify.RunMock(ctx, *tenant, h, func(hub *payments.PaymentHub) http.Handler { return api.NewServer(hub) })
+		}
 		must(err)
 		if *asJSON {
 			printJSON(rep)
@@ -120,23 +132,86 @@ func main() {
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		addr := fs.String("addr", "127.0.0.1:8093", "HTTP listen address")
-		authToken := fs.String("auth-token", "", "Require Authorization: Bearer <token> on every request")
+		authToken := fs.String("auth-token", "", "Require a bearer token (defaults to KP_API_AUTH_TOKEN)")
+		tlsCert := fs.String("tls-cert", "", "TLS certificate file")
+		tlsKey := fs.String("tls-key", "", "TLS private key file")
 		dialect := fs.String("db-dialect", "sqlite", "DB dialect")
-		dsn := fs.String("db-dsn", "", "Database DSN")
+		dsn := fs.String("db-dsn", "", "Database DSN (defaults to KP_DB_DSN)")
 		prefix := fs.String("table-prefix", "kp_", "Table prefix")
 		schema := fs.String("db-schema", "", "Optional SQL schema")
 		parseFlags(fs, os.Args[2:])
+		if *authToken == "" {
+			*authToken = os.Getenv("KP_API_AUTH_TOKEN")
+		}
+		if *dsn == "" {
+			*dsn = os.Getenv("KP_DB_DSN")
+		}
+		listener, err := openListener(*addr, *authToken, *tlsCert, *tlsKey)
+		must(err)
+		defer listener.Close()
 		h := openHub(*dialect, *dsn, *prefix, *schema)
-		fmt.Printf("kenya-payments listening on http://localhost%s (store=%s)\n", *addr, h.Store.DriverInfo())
 		opts := api.ServerOptions{}
 		if *authToken != "" {
 			opts.Middleware = bearerAuth(*authToken)
 		}
-		must(http.ListenAndServe(*addr, api.NewServerWithOptions(h, opts)))
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		must(serve(ctx, listener, api.NewServerWithOptions(h, opts), *tlsCert, *tlsKey))
 
 	default:
 		printUsage()
 		exitWith(1)
+	}
+}
+
+func openListener(addr, token, certFile, keyFile string) (net.Listener, error) {
+	if (certFile == "") != (keyFile == "") {
+		return nil, fmt.Errorf("--tls-cert and --tls-key must be supplied together")
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if !listener.Addr().(*net.TCPAddr).IP.IsLoopback() && (token == "" || certFile == "") {
+		_ = listener.Close()
+		return nil, fmt.Errorf("a non-loopback listener requires a bearer token and TLS")
+	}
+	return listener, nil
+}
+
+func serve(ctx context.Context, listener net.Listener, handler http.Handler, certFile, keyFile string) error {
+	server := &http.Server{
+		Handler:           handler,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
+	result := make(chan error, 1)
+	go func() {
+		if certFile != "" {
+			result <- server.ServeTLS(listener, certFile, keyFile)
+			return
+		}
+		result <- server.Serve(listener)
+	}()
+	fmt.Printf("kenya-payments mock server listening on %s\n", listener.Addr())
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			_ = server.Close()
+			return err
+		}
+		if err := <-result; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
 }
 
@@ -152,9 +227,7 @@ func parseFlags(fs *flag.FlagSet, args []string) {
 	}
 }
 
-// bearerAuth rejects unauthenticated requests to the development server.
-// The core API deliberately performs no authentication of its own, so the CLI
-// must install middleware when --auth-token is provided.
+// bearerAuth protects all development server routes when a token is configured.
 func bearerAuth(token string) func(http.Handler) http.Handler {
 	wantBearer := []byte("Bearer " + token)
 	wantToken := []byte(token)
@@ -164,7 +237,7 @@ func bearerAuth(token string) func(http.Handler) http.Handler {
 			providedToken := []byte(r.Header.Get("X-Auth-Token"))
 			if subtle.ConstantTimeCompare(providedBearer, wantBearer) == 1 ||
 				subtle.ConstantTimeCompare(providedToken, wantToken) == 1 {
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(w, api.WithAuthenticated(r))
 				return
 			}
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -192,8 +265,12 @@ func exitWith(code int) {
 }
 
 func openHub(dialect, dsn, prefix, schema string) *payments.PaymentHub {
+	return openHubWithMigration(dialect, dsn, prefix, schema, true)
+}
+
+func openHubWithMigration(dialect, dsn, prefix, schema string, migrate bool) *payments.PaymentHub {
 	cfg := payments.Config{
-		TablePrefix: prefix, SchemaName: schema, AutoMigrate: true,
+		TablePrefix: prefix, SchemaName: schema, AutoMigrate: migrate,
 		// The CLI is a loopback development tool; its serve command binds to
 		// 127.0.0.1 by default.
 		AllowUnauthenticatedWebhooks:  true,

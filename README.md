@@ -1,10 +1,12 @@
 # kenya-payments
 
-A Go library for Kenyan payments: **M-Pesa Daraja (STK, C2B, B2C, B2B, reversals), Airtel Money, card/PesaLink, KRA VAT invoices, a double-entry ledger, reconciliation and a tamper-evident audit trail**.
+A Go library for Kenyan payments with M-Pesa Daraja and Airtel Money adapters, card checkout initialization, VAT calculations, a double-entry ledger, reconciliation, and a tamper-evident audit trail. Build with Go 1.27.4 or newer.
 
 ## Start here
 
 **New to the library?** Read the [Getting Started guide](docs/getting-started.md). It explains the vocabulary, walks through a mock STK Push and callback, then shows a production M-Pesa configuration and HTTP mounting.
+
+Before accepting live traffic, review [Deployment and operations](docs/architecture.md#deployment-and-operations) and the [provider workflows](docs/mpesa-daraja-and-rails.md#settlement-coverage).
 
 ### The shortest possible example
 
@@ -48,10 +50,10 @@ M-Pesa you must supply `BaseURL`, `ConsumerKey`, `ConsumerSecret`, `ShortCode`,
 ## Core Capabilities
 
 - **Integer-Cent KES Math, CBK Limits & KRA VAT** ([`money/money.go`](money/money.go)): Exact minor-unit arithmetic (`int64` cents), Safaricom/CBK `KES 1`–`KES 250,000` validation, Kenya **16% VAT** vs **medical VAT-exempt** calculation, and exact basis-point marketplace split math.
-- **Full Daraja 2.0 & Airtel Money rails** ([`gateway/`](gateway/mpesa_endpoints.go)): OAuth token caching, STK Push + query, C2B registration/simulation, B2C, B2B, full/partial reversal, transaction status, account balance, Airtel collection/disbursement/refund/status/balance, normalized callbacks, HMAC verification, and replay deduplication.
+- **Daraja and Airtel Money adapters** with OAuth token caching, collections, disbursements, status and balance queries, and normalized webhooks. See the [provider endpoint and settlement coverage](docs/mpesa-daraja-and-rails.md).
 - **Double-Entry General Ledger & Statement Reconciliation** ([`ledger/`](ledger/ledger.go), [`reconcile/`](reconcile/reconcile.go)): Strictly enforces `SUM(debits) == SUM(credits)` (`ErrUnbalancedJournal`), automated Trial Balance auditing, and settlement discrepancy detection.
 - **Database-Agnostic Persistence** ([`store/`](store/store.go)): Shared host SQL DB (`kp_` prefix), Dedicated Finance DB, Split Audit DB (`store.SplitStore`), or NoSQL / In-Memory.
-- **Immutable SHA-256 Financial Audit Chain & PII Redaction** ([`audit/`](audit/audit.go), [`redaction/`](redaction/redaction.go)).
+- **Tamper-evident SHA-256 audit chain** with [PII redaction](redaction/redaction.go).
 - **Predefined Routes, Smart 404 Suggestions, Embedded Studio UI (`/ui/`), CLI, Go/Python/TS SDKs**.
 
 ## Using the single-import API (once you know the basics)
@@ -65,7 +67,7 @@ import kp "github.com/kenya-payments/kenya-payments"
 // Stateless helpers.
 phone, err := kp.NormalizePhone("0712345678") // "254712345678"
 cents := kp.FromMajor(1500)                 // 150000 (M-Pesa sends whole KES)
-vat, total := kp.CalculateVAT(cents, false)   // 24008, 174058
+vat, total := kp.CalculateVAT(cents, false)   // 24000, 174000
 
 // Stateful payment operations.
 client, err := kp.NewMemoryClient() // zero-config; use kp.New(kp.Config{...}) for SQL
@@ -114,38 +116,22 @@ and reconciliation requests use the same normalization.
 
 ```bash
 go vet ./...
+go mod verify
 go test -race -cover ./...
+govulncheck ./...
 go build -o bin/kenya-payments ./cli
 
 ./bin/kenya-payments verify --db-dialect sqlite --db-dsn ./payments.db --tenant gck
 ./bin/kenya-payments serve --addr 127.0.0.1:8093 --auth-token dev-secret --db-dialect sqlite --db-dsn ./payments.db
 ```
 
-## Security, performance & portability notes
+## Security, performance, and portability
 
-- **Fail-closed webhooks**: card/Airtel webhook HMAC verification rejects requests
-  when no secret is configured. M-Pesa webhooks likewise fail closed (503) unless
-  `Config.MpesaWebhookSecret` is set; send `X-KP-Webhook-Token` or
-  `X-KP-Webhook-Signature` (HMAC-SHA256/SHA512, compared in constant time).
-  `kp.NewMemoryClient()` sets `AllowUnauthenticatedWebhooks` for local tests and
-  examples only — never enable it on an Internet-facing server.
-- **Bounded inputs**: all API JSON bodies and provider HTTP responses are size-limited
-  (1 MiB default, configurable with `api.ServerOptions.MaxRequestBodyBytes`); errors
-  echo at most 4 KiB of untrusted provider text. HTTP clients enforce TLS 1.2 minimum.
-- **Mount-time middleware**: `api.MountOptions.Middleware` / `api.ServerOptions.Middleware`
-  is the hook for authentication, rate limiting and request logging. Mutating endpoints
-  (payments, payouts, invoices, refunds, reconciliation and `/v1/verify/run`) fail closed
-  with 503 unless `Config.APIAuthToken` is set (`Authorization: Bearer <token>`), host
-  middleware authenticates the request, or `AllowUnauthenticatedMutations` is explicitly
-  enabled for local development (`kp.NewMemoryClient()` and the CLI do this). Webhooks
-  are authenticated independently by their provider secrets.
-- **Index-backed lookups**: payment lookup by checkout ID, order reference or
-  idempotency key avoids full-table scans, with a scan fallback for data written by
-  other processes. `go test ./store -bench BenchmarkPaymentLookup` measures the hot path.
-- **No CGO**: all bundled SQL drivers are pure Go. Cross-compilation verified with
-  `CGO_ENABLED=0` for linux/amd64, windows/amd64 and darwin/arm64. SQL Server and
-  Oracle drivers are intentionally external; `sql.Open` now reports a missing driver
-  with an actionable message instead of failing mysteriously at `Ping`.
+- Financial HTTP reads and writes require authentication. Use the operator bearer token for trusted services and tenant-scoped host middleware for tenant users. Provider webhooks authenticate separately. See the [HTTP reference](docs/api-and-cli.md#how-http-requests-work).
+- SQL stores reserve idempotency keys before dispatch. Uncertain provider outcomes keep their reservation until reconciled. SQL settlement groups the payment, invoice, journal, and audit writes in one transaction when they share a database.
+- Provider clients require TLS 1.2 or newer for remote connections and reject redirects. API JSON requests and provider responses have a 1 MiB default limit.
+- SQL lists decode rows incrementally. Journal reference and idempotency lookups use database indexes. `go test ./store -bench BenchmarkPaymentLookup` measures payment lookup performance.
+- The bundled PostgreSQL, MySQL, and SQLite drivers are pure Go. CI checks CGO-free builds on Linux, macOS, and Windows targets. SQL Server and Oracle use external drivers. See the [database support notes](docs/architecture.md).
 
 ### Examples
 

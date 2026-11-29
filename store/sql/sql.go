@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -122,18 +123,48 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 	if !driverRegistered(drv) {
 		return nil, fmt.Errorf("SQL driver %q for dialect %q is not registered: import github.com/kenya-payments/kenya-payments/store/sql/drivers (postgres, mysql, sqlite) or your own database/sql driver before calling sql.Open", drv, dialect)
 	}
+	if clean.Dialect == DialectSQLite {
+		dsn, err = sqliteDSN(dsn)
+		if err != nil {
+			return nil, err
+		}
+	}
 	db, err := stdsql.Open(drv, dsn)
 	if err != nil {
 		return nil, err
 	}
-	if dialect == DialectSQLite {
+	if clean.Dialect == DialectSQLite {
 		db.SetMaxOpenConns(1)
 	}
-	if err := db.Ping(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return &Store{db: db, opts: clean, ownsDB: true}, nil
+}
+
+func sqliteDSN(dsn string) (string, error) {
+	path, query, _ := strings.Cut(dsn, "?")
+	options, err := url.ParseQuery(query)
+	if err != nil {
+		return "", fmt.Errorf("invalid SQLite connection options: %w", err)
+	}
+	if !options.Has("_txlock") {
+		options.Set("_txlock", "immediate")
+	}
+	hasBusyTimeout := options.Has("_busy_timeout")
+	for _, pragma := range options["_pragma"] {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(pragma)), "busy_timeout") {
+			hasBusyTimeout = true
+			break
+		}
+	}
+	if !hasBusyTimeout {
+		options.Add("_pragma", "busy_timeout(2500)")
+	}
+	return path + "?" + options.Encode(), nil
 }
 
 // driverRegistered reports whether a database/sql driver has been imported.
@@ -188,12 +219,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	payloadType := "TEXT"
+	switch s.opts.Dialect {
+	case DialectMySQL:
+		payloadType = "MEDIUMTEXT"
+	case DialectSQLServer:
+		payloadType = "NVARCHAR(MAX)"
+	case DialectOracle:
+		payloadType = "CLOB"
+	}
 	for _, base := range []string{"payments", "invoices", "payouts", "journal_entries", "webhooks", "reconciliations"} {
-		ddl := fmt.Sprintf(
-			`CREATE TABLE IF NOT EXISTS %s (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, ref_key VARCHAR(255), payload TEXT NOT NULL)`,
-			s.table(base),
-		)
-		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+		columns := fmt.Sprintf("id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, ref_key VARCHAR(255), payload %s NOT NULL", payloadType)
+		if err := s.createTable(ctx, base, columns); err != nil {
 			return fmt.Errorf("migrating %s: %w", base, err)
 		}
 	}
@@ -202,38 +239,83 @@ func (s *Store) Migrate(ctx context.Context) error {
 	// the same caller-supplied key. Empty keys are stored as NULL so ordinary
 	// payments remain unrestricted.
 	for _, base := range []string{"payments", "payouts", "journal_entries"} {
-		idx := fmt.Sprintf(`CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s (tenant_id, ref_key)`, s.table(base+"_ref_uq"), s.table(base))
-		if _, err := s.db.ExecContext(ctx, idx); err != nil && !isConstraintError(err) {
+		if err := s.createUniqueIndex(ctx, base, "ref_uq", "tenant_id, ref_key", true); err != nil {
 			return fmt.Errorf("migrating idempotency index for %s: %w", base, err)
 		}
 	}
-	auditDDL := fmt.Sprintf(
-		`CREATE TABLE IF NOT EXISTS %s (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, seq BIGINT NOT NULL, payload TEXT NOT NULL)`,
-		s.table("audit_log"),
-	)
-	if _, err := s.db.ExecContext(ctx, auditDDL); err != nil {
+	sequenceType := "BIGINT"
+	if s.opts.Dialect == DialectOracle {
+		sequenceType = "NUMBER(19)"
+	}
+	columns := fmt.Sprintf("id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, seq %s NOT NULL, payload %s NOT NULL", sequenceType, payloadType)
+	if err := s.createTable(ctx, "audit_log", columns); err != nil {
 		return fmt.Errorf("migrating audit_log: %w", err)
 	}
-	seqIndex := fmt.Sprintf(`CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s (tenant_id, seq)`, s.table("audit_seq_uq"), s.table("audit_log"))
-	if _, err := s.db.ExecContext(ctx, seqIndex); err != nil {
-		// Older databases may already contain duplicate sequences; do not make
-		// migration fatal, but atomic appends will then report contention.
-		_ = err
+	if err := s.createUniqueIndex(ctx, "audit_log", "audit_seq_uq", "tenant_id, seq", false); err != nil {
+		return fmt.Errorf("migrating audit sequence index: %w", err)
 	}
 	return nil
 }
 
+func (s *Store) createTable(ctx context.Context, base, columns string) error {
+	table := s.table(base)
+	ddl := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)", table, columns)
+	switch s.opts.Dialect {
+	case DialectMySQL:
+		ddl += " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+	case DialectSQLServer:
+		ddl = fmt.Sprintf("IF OBJECT_ID(N'%s', N'U') IS NULL CREATE TABLE %s (%s)", table, table, columns)
+	case DialectOracle:
+		ddl = fmt.Sprintf("CREATE TABLE %s (%s)", table, columns)
+	}
+	_, err := s.db.ExecContext(ctx, ddl)
+	if s.opts.Dialect == DialectOracle && err != nil && strings.Contains(err.Error(), "ORA-00955") {
+		return nil
+	}
+	return err
+}
+
+func (s *Store) createUniqueIndex(ctx context.Context, base, suffix, columns string, nullableRef bool) error {
+	table := s.table(base)
+	name := s.opts.TablePrefix + base + "_" + suffix
+	if !nullableRef {
+		name = s.opts.TablePrefix + suffix // Preserve the existing audit index name.
+	}
+	ddl := fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)", name, table, columns)
+	switch s.opts.Dialect {
+	case DialectPostgres, DialectSQLite:
+		ddl = strings.Replace(ddl, "CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX IF NOT EXISTS ", 1)
+	case DialectSQLServer:
+		ddl = fmt.Sprintf("IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'%s' AND object_id=OBJECT_ID(N'%s')) %s", name, table, ddl)
+		if nullableRef {
+			ddl += " WHERE ref_key IS NOT NULL"
+		}
+	}
+	_, err := s.db.ExecContext(ctx, ddl)
+	if err != nil && ((s.opts.Dialect == DialectMySQL && strings.Contains(err.Error(), "Error 1061")) ||
+		(s.opts.Dialect == DialectOracle && strings.Contains(err.Error(), "ORA-00955"))) {
+		return nil
+	}
+	return err
+}
+
 func (s *Store) DiscoverTables(ctx context.Context) ([]string, error) {
 	var q string
+	var args []any
 	switch s.opts.Dialect {
 	case DialectSQLite:
 		q = `SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`
 	case DialectPostgres:
-		q = `SELECT tablename FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY tablename`
+		q = `SELECT tablename FROM pg_tables WHERE schemaname=COALESCE(NULLIF($1,''), current_schema()) ORDER BY tablename`
+		args = append(args, s.opts.SchemaName)
+	case DialectMySQL:
+		q = `SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() ORDER BY table_name`
+	case DialectOracle:
+		q = `SELECT table_name FROM user_tables ORDER BY table_name`
 	default:
 		q = `SELECT table_name FROM information_schema.tables ORDER BY table_name`
 	}
-	rows, err := s.db.QueryContext(ctx, q)
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -257,60 +339,98 @@ func (s *Store) upsert(ctx context.Context, base, id, tenantID, refKey string, o
 	if err != nil {
 		return err
 	}
-	tbl := s.table(base)
-	values := fmt.Sprintf(`(%s, %s, %s, %s)`, s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-	var ref any = refKey
-	if refKey == "" {
-		ref = nil // multiple NULLs are allowed; empty keys must not collide
-	}
-	args := []any{id, tenantID, ref, string(raw)}
+	ref := nullableKey(refKey)
 	if stmt, ok := s.atomicUpsertStatement(base); ok {
-		if _, err := s.execRetryBusy(ctx, stmt, args...); err != nil {
-			if isConstraintError(err) {
-				return fmt.Errorf("%w: %v", store.ErrAlreadyExists, err)
-			}
-			return err
+		res, err := s.execRetryBusy(ctx, stmt, id, tenantID, ref, string(raw))
+		if err != nil {
+			return duplicateError(err)
+		}
+		if n, err := res.RowsAffected(); err == nil && n == 0 {
+			return store.ErrAlreadyExists
 		}
 		return nil
 	}
-	switch s.opts.Dialect {
-	default:
-		upd := fmt.Sprintf(`UPDATE %s SET tenant_id=%s, ref_key=%s, payload=%s WHERE id=%s`, tbl, s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-		res, err := s.db.ExecContext(ctx, upd, tenantID, ref, string(raw), id)
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err == nil && n > 0 {
-			return nil
-		}
-		ins := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, ref_key, payload) VALUES %s`, tbl, values)
-		_, err = s.db.ExecContext(ctx, ins, id, tenantID, ref, string(raw))
+	// MySQL's native upsert reacts to any unique index, including ref_key.
+	// Only update the requested row after an insert reports a conflict.
+	if err := s.insert(ctx, base, id, tenantID, ref, raw); !errors.Is(err, store.ErrAlreadyExists) {
 		return err
 	}
+	table := s.table(base)
+	where := "id=? AND BINARY id=BINARY ? AND BINARY tenant_id=BINARY ?"
+	res, err := s.execRetryBusy(ctx, "UPDATE "+table+" SET ref_key=?, payload=? WHERE "+where, ref, string(raw), id, id, tenantID)
+	if err != nil {
+		return duplicateError(err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		return nil
+	}
+	// An unchanged row reports zero changed rows by default on MySQL.
+	var match string
+	err = s.scanRowRetryBusy(ctx, &match, "SELECT id FROM "+table+" WHERE "+where, id, id, tenantID)
+	if errors.Is(err, stdsql.ErrNoRows) {
+		return store.ErrAlreadyExists
+	}
+	return err
 }
 
-func (s *Store) loadPayloads(ctx context.Context, base, tenantID string) ([][]byte, error) {
-	tbl := s.table(base)
-	var rows *stdsql.Rows
-	var err error
-	if tenantID != "" {
-		rows, err = s.queryRetryBusy(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s`, tbl, s.ph(1)), tenantID)
-	} else {
-		rows, err = s.queryRetryBusy(ctx, fmt.Sprintf(`SELECT payload FROM %s`, tbl))
+func nullableKey(key string) any {
+	if key == "" {
+		return nil
 	}
+	return key
+}
+
+func duplicateError(err error) error {
+	if isConstraintError(err) {
+		return store.ErrAlreadyExists
+	}
+	return err
+}
+
+func (s *Store) insert(ctx context.Context, base, id, tenantID string, ref any, raw []byte) error {
+	stmt := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, ref_key, payload) VALUES (%s, %s, %s, %s)`,
+		s.table(base), s.ph(1), s.ph(2), s.ph(3), s.ph(4))
+	if s.opts.Dialect == DialectPostgres || s.opts.Dialect == DialectSQLite {
+		stmt += " ON CONFLICT DO NOTHING"
+	}
+	res, err := s.execRetryBusy(ctx, stmt, id, tenantID, ref, string(raw))
+	if err != nil {
+		return duplicateError(err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return store.ErrAlreadyExists
+	}
+	return nil
+}
+
+func listRecords[T any](ctx context.Context, s *Store, base, tenantID string, include func(*T) bool) ([]*T, error) {
+	query := "SELECT payload FROM " + s.table(base)
+	var args []any
+	if tenantID != "" {
+		query += " WHERE tenant_id=" + s.ph(1)
+		args = append(args, tenantID)
+	}
+	rows, err := s.queryRetryBusy(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", base, err)
 	}
 	defer rows.Close()
-	var out [][]byte
+
+	var records []*T
 	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
 			return nil, err
 		}
-		out = append(out, []byte(p))
+		var record T
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return nil, fmt.Errorf("corrupt stored record in %s: %w", base, err)
+		}
+		if include(&record) {
+			records = append(records, &record)
+		}
 	}
-	return out, rows.Err()
+	return records, rows.Err()
 }
 
 func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
@@ -332,6 +452,18 @@ func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
 		s.orderIndex.Store(indexKey(p.TenantID, p.OrderReference), key)
 	}
 	return nil
+}
+
+func (s *Store) ReservePayment(ctx context.Context, p *store.PaymentIntent) error {
+	if p == nil || strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.ID) == "" ||
+		!utf8.ValidString(p.TenantID) || !utf8.ValidString(p.ID) {
+		return fmt.Errorf("payment requires a valid non-empty id and tenant_id")
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return s.insert(ctx, "payments", p.TenantID+"::"+p.ID, p.TenantID, nullableKey(p.IdempotencyKey), raw)
 }
 
 // getPaymentByRowKey is the O(1) point lookup used by the secondary indexes.
@@ -362,6 +494,9 @@ func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.Pay
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return nil, fmt.Errorf("corrupt stored record: %w", err)
 	}
+	if p.TenantID != tenantID || p.ID != id {
+		return nil, store.ErrNotFound
+	}
 	return &p, nil
 }
 
@@ -380,6 +515,9 @@ func (s *Store) GetPaymentByIdempotencyKey(ctx context.Context, tenantID, key st
 	var p store.PaymentIntent
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return nil, fmt.Errorf("corrupt stored record: %w", err)
+	}
+	if p.TenantID != tenantID || p.IdempotencyKey != key {
+		return nil, store.ErrNotFound
 	}
 	return &p, nil
 }
@@ -431,26 +569,14 @@ func (s *Store) GetPaymentByOrderRef(ctx context.Context, tenantID, orderRef str
 }
 
 func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.PaymentIntent, error) {
-	rows, err := s.loadPayloads(ctx, "payments", f.TenantID)
+	records, err := listRecords(ctx, s, "payments", f.TenantID, func(record *store.PaymentIntent) bool {
+		return (f.TenantID == "" || record.TenantID == f.TenantID) && (f.Status == "" || record.Status == f.Status) && (f.Rail == "" || record.Rail == f.Rail)
+	})
 	if err != nil {
 		return nil, err
 	}
-	var out []*store.PaymentIntent
-	for _, b := range rows {
-		var p store.PaymentIntent
-		if json.Unmarshal(b, &p) != nil {
-			continue
-		}
-		if f.Status != "" && p.Status != f.Status {
-			continue
-		}
-		if f.Rail != "" && p.Rail != f.Rail {
-			continue
-		}
-		out = append(out, &p)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	return out, nil
+	sort.Slice(records, func(i, j int) bool { return records[i].CreatedAt.Before(records[j].CreatedAt) })
+	return records, nil
 }
 
 func (s *Store) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
@@ -476,22 +602,16 @@ func (s *Store) GetInvoice(ctx context.Context, tenantID, id string) (*store.Inv
 	if err := json.Unmarshal([]byte(raw), &inv); err != nil {
 		return nil, fmt.Errorf("corrupt stored record: %w", err)
 	}
+	if inv.TenantID != tenantID || inv.ID != id {
+		return nil, store.ErrNotFound
+	}
 	return &inv, nil
 }
 
 func (s *Store) ListInvoices(ctx context.Context, f store.Filter) ([]*store.Invoice, error) {
-	rows, err := s.loadPayloads(ctx, "invoices", f.TenantID)
-	if err != nil {
-		return nil, err
-	}
-	var out []*store.Invoice
-	for _, b := range rows {
-		var inv store.Invoice
-		if json.Unmarshal(b, &inv) == nil {
-			out = append(out, &inv)
-		}
-	}
-	return out, nil
+	return listRecords(ctx, s, "invoices", f.TenantID, func(record *store.Invoice) bool {
+		return (f.TenantID == "" || record.TenantID == f.TenantID)
+	})
 }
 
 func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
@@ -505,6 +625,18 @@ func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
 	return s.upsert(ctx, "payouts", p.TenantID+"::"+p.ID, p.TenantID, p.IdempotencyKey, p)
 }
 
+func (s *Store) ReservePayout(ctx context.Context, p *store.Payout) error {
+	if p == nil || strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.ID) == "" ||
+		!utf8.ValidString(p.TenantID) || !utf8.ValidString(p.ID) {
+		return fmt.Errorf("payout requires a valid non-empty id and tenant_id")
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return s.insert(ctx, "payouts", p.TenantID+"::"+p.ID, p.TenantID, nullableKey(p.IdempotencyKey), raw)
+}
+
 func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payout, error) {
 	var raw string
 	if err := s.scanRowRetryBusy(ctx, &raw, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payouts"), s.ph(1)), tenantID+"::"+id); err != nil {
@@ -516,6 +648,9 @@ func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payo
 	var p store.Payout
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return nil, fmt.Errorf("corrupt stored record: %w", err)
+	}
+	if p.TenantID != tenantID || p.ID != id {
+		return nil, store.ErrNotFound
 	}
 	return &p, nil
 }
@@ -536,22 +671,16 @@ func (s *Store) GetPayoutByIdempotencyKey(ctx context.Context, tenantID, key str
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return nil, fmt.Errorf("corrupt stored record: %w", err)
 	}
+	if p.TenantID != tenantID || p.IdempotencyKey != key {
+		return nil, store.ErrNotFound
+	}
 	return &p, nil
 }
 
 func (s *Store) ListPayouts(ctx context.Context, f store.Filter) ([]*store.Payout, error) {
-	rows, err := s.loadPayloads(ctx, "payouts", f.TenantID)
-	if err != nil {
-		return nil, err
-	}
-	var out []*store.Payout
-	for _, b := range rows {
-		var p store.Payout
-		if json.Unmarshal(b, &p) == nil {
-			out = append(out, &p)
-		}
-	}
-	return out, nil
+	return listRecords(ctx, s, "payouts", f.TenantID, func(record *store.Payout) bool {
+		return (f.TenantID == "" || record.TenantID == f.TenantID)
+	})
 }
 
 func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
@@ -565,23 +694,41 @@ func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
 	// Include the reference type so a payment settlement and its refund can
 	// both post journals for the same payment ID, while duplicate postings of
 	// the same operation are rejected by the unique (tenant, ref_key) index.
-	return s.upsert(ctx, "journal_entries", j.TenantID+"::"+j.ID, j.TenantID, j.ReferenceType+"::"+j.ReferenceID, j)
+	raw, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	return s.insert(ctx, "journal_entries", j.TenantID+"::"+j.ID, j.TenantID, j.ReferenceType+"::"+j.ReferenceID, raw)
 }
 
 func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.JournalEntry, error) {
-	rows, err := s.loadPayloads(ctx, "journal_entries", f.TenantID)
+	records, err := listRecords(ctx, s, "journal_entries", f.TenantID, func(record *store.JournalEntry) bool {
+		return (f.TenantID == "" || record.TenantID == f.TenantID) && (f.RefID == "" || record.ReferenceID == f.RefID)
+	})
 	if err != nil {
 		return nil, err
 	}
-	var out []*store.JournalEntry
-	for _, b := range rows {
-		var j store.JournalEntry
-		if json.Unmarshal(b, &j) == nil && (f.RefID == "" || j.ReferenceID == f.RefID) {
-			out = append(out, &j)
+	sort.Slice(records, func(i, j int) bool { return records[i].PostedAt.Before(records[j].PostedAt) })
+	return records, nil
+}
+
+func (s *Store) GetJournalByReference(ctx context.Context, tenantID, referenceType, referenceID string) (*store.JournalEntry, error) {
+	var raw string
+	query := fmt.Sprintf("SELECT payload FROM %s WHERE tenant_id=%s AND ref_key=%s", s.table("journal_entries"), s.ph(1), s.ph(2))
+	if err := s.scanRowRetryBusy(ctx, &raw, query, tenantID, referenceType+"::"+referenceID); err != nil {
+		if errors.Is(err, stdsql.ErrNoRows) {
+			return nil, store.ErrNotFound
 		}
+		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].PostedAt.Before(out[j].PostedAt) })
-	return out, nil
+	var journal store.JournalEntry
+	if err := json.Unmarshal([]byte(raw), &journal); err != nil {
+		return nil, fmt.Errorf("corrupt stored journal: %w", err)
+	}
+	if journal.TenantID != tenantID || journal.ReferenceType != referenceType || journal.ReferenceID != referenceID {
+		return nil, store.ErrNotFound
+	}
+	return &journal, nil
 }
 
 func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) (bool, error) {
@@ -619,18 +766,9 @@ func (s *Store) SaveReconciliation(ctx context.Context, r *store.ReconciliationR
 }
 
 func (s *Store) ListReconciliations(ctx context.Context, f store.Filter) ([]*store.ReconciliationReport, error) {
-	rows, err := s.loadPayloads(ctx, "reconciliations", f.TenantID)
-	if err != nil {
-		return nil, err
-	}
-	var out []*store.ReconciliationReport
-	for _, b := range rows {
-		var r store.ReconciliationReport
-		if json.Unmarshal(b, &r) == nil {
-			out = append(out, &r)
-		}
-	}
-	return out, nil
+	return listRecords(ctx, s, "reconciliations", f.TenantID, func(record *store.ReconciliationReport) bool {
+		return (f.TenantID == "" || record.TenantID == f.TenantID)
+	})
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
@@ -647,7 +785,7 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 	}
 	ins := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, seq, payload) VALUES (%s, %s, %s, %s)`,
 		s.table("audit_log"), s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-	_, err = s.db.ExecContext(ctx, ins, entry.TenantID+"::"+entry.ID, entry.TenantID, entry.Sequence, string(raw))
+	_, err = s.execRetryBusy(ctx, ins, entry.TenantID+"::"+entry.ID, entry.TenantID, entry.Sequence, string(raw))
 	return err
 }
 
@@ -656,9 +794,9 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 	var rows *stdsql.Rows
 	var err error
 	if f.TenantID != "" {
-		rows, err = s.db.QueryContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s ORDER BY seq ASC`, tbl, s.ph(1)), f.TenantID)
+		rows, err = s.queryRetryBusy(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s ORDER BY seq ASC`, tbl, s.ph(1)), f.TenantID)
 	} else {
-		rows, err = s.db.QueryContext(ctx, fmt.Sprintf(`SELECT payload FROM %s ORDER BY seq ASC`, tbl))
+		rows, err = s.queryRetryBusy(ctx, fmt.Sprintf(`SELECT payload FROM %s ORDER BY seq ASC`, tbl))
 	}
 	if err != nil {
 		return nil, err
@@ -671,7 +809,12 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 			return nil, err
 		}
 		var a store.AuditEntry
-		if json.Unmarshal([]byte(p), &a) == nil {
+		dec := json.NewDecoder(strings.NewReader(p))
+		dec.UseNumber()
+		if err := dec.Decode(&a); err != nil {
+			return nil, fmt.Errorf("corrupt stored audit record: %w", err)
+		}
+		if f.TenantID == "" || a.TenantID == f.TenantID {
 			out = append(out, &a)
 		}
 	}
@@ -679,103 +822,56 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
-	tbl := s.table("audit_log")
-	var p string
-	if err := s.scanRowRetryBusy(ctx, &p, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s ORDER BY seq DESC LIMIT 1`, tbl, s.ph(1)), tenantID); err != nil {
-		if err == stdsql.ErrNoRows {
+	where := fmt.Sprintf(" FROM %s WHERE tenant_id=%s ORDER BY seq DESC", s.table("audit_log"), s.ph(1))
+	query := "SELECT payload" + where + " LIMIT 1"
+	switch s.opts.Dialect {
+	case DialectSQLServer:
+		query = "SELECT TOP (1) payload" + where
+	case DialectOracle:
+		query = "SELECT payload" + where + " FETCH FIRST 1 ROWS ONLY"
+	}
+	var raw string
+	if err := s.scanRowRetryBusy(ctx, &raw, query, tenantID); err != nil {
+		if errors.Is(err, stdsql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	var a store.AuditEntry
-	if err := json.Unmarshal([]byte(p), &a); err != nil {
-		return nil, fmt.Errorf("corrupt stored record: %w", err)
+	var entry store.AuditEntry
+	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		return nil, fmt.Errorf("corrupt stored audit record: %w", err)
 	}
-	return &a, nil
+	if entry.TenantID != tenantID {
+		return nil, fmt.Errorf("stored audit record has mismatched tenant")
+	}
+	return &entry, nil
 }
 
-// AppendAuditAtomic serializes sequence allocation, hash linking and insertion
-// inside a transaction. A unique (tenant_id, seq) index makes a concurrent
-// writer from another process lose the race; we retry with the refreshed last
-// entry instead of silently creating a forked chain.
+// AppendAuditAtomic allocates the next sequence and appends the linked entry.
 func (s *Store) AppendAuditAtomic(ctx context.Context, entry *store.AuditEntry, assign func(*store.AuditEntry) error) error {
 	if entry == nil {
 		return fmt.Errorf("audit entry is nil")
 	}
-	if strings.TrimSpace(entry.TenantID) == "" || strings.TrimSpace(entry.ID) == "" ||
-		!utf8.ValidString(entry.TenantID) || !utf8.ValidString(entry.ID) {
-		return fmt.Errorf("audit entry requires a valid non-empty id and tenant_id")
-	}
-	tbl := s.table("audit_log")
-	lastQuery := fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s ORDER BY seq DESC LIMIT 1`, tbl, s.ph(1))
-	ins := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, seq, payload) VALUES (%s, %s, %s, %s)`, tbl, s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-
-	const attempts = 50
-	var lastErr error
-	for attempt := 0; attempt < attempts; attempt++ {
-		tx, err := s.db.BeginTx(ctx, nil)
+	return s.Transact(ctx, func(ctx context.Context) error {
+		last, err := s.LastAudit(ctx, entry.TenantID)
 		if err != nil {
-			if isBusyError(err) && backoff(ctx, attempt) {
-				continue
-			}
-			return fmt.Errorf("begin audit transaction: %w", err)
+			return err
 		}
-		seq, prev := int64(1), "GENESIS"
-		var raw string
-		err = tx.QueryRowContext(ctx, lastQuery, entry.TenantID).Scan(&raw)
-		switch {
-		case err == nil:
-			var last store.AuditEntry
-			if e := json.Unmarshal([]byte(raw), &last); e != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("corrupt stored audit record: %w", e)
-			}
-			seq, prev = last.Sequence+1, last.EntryHash
-		case errors.Is(err, stdsql.ErrNoRows):
-			// first entry for this tenant
-		default:
-			_ = tx.Rollback()
-			if isBusyError(err) && backoff(ctx, attempt) {
-				continue
-			}
-			return fmt.Errorf("read last audit entry: %w", err)
+		entry.Sequence, entry.PrevHash = 1, "GENESIS"
+		if last != nil {
+			entry.Sequence, entry.PrevHash = last.Sequence+1, last.EntryHash
 		}
-		entry.Sequence, entry.PrevHash = seq, prev
 		if assign != nil {
-			if e := assign(entry); e != nil {
-				_ = tx.Rollback()
-				return e
+			if err := assign(entry); err != nil {
+				return err
 			}
 		}
-		payload, e := json.Marshal(entry)
-		if e != nil {
-			_ = tx.Rollback()
-			return e
+		if err := s.AppendAudit(ctx, entry); isConstraintError(err) {
+			return errAuditSequenceConflict
+		} else {
+			return err
 		}
-		_, lastErr = tx.ExecContext(ctx, ins, entry.TenantID+"::"+entry.ID, entry.TenantID, seq, string(payload))
-		if isBusyError(lastErr) {
-			_ = tx.Rollback()
-			if !backoff(ctx, attempt) {
-				return lastErr
-			}
-			continue
-		}
-		if lastErr == nil {
-			if commitErr := tx.Commit(); commitErr != nil {
-				if isBusyError(commitErr) && backoff(ctx, attempt) {
-					continue
-				}
-				return fmt.Errorf("commit audit entry: %w", commitErr)
-			}
-			return nil
-		}
-		_ = tx.Rollback()
-		// Another writer won the sequence; re-read and try again.
-		if !isConstraintError(lastErr) {
-			return fmt.Errorf("insert audit entry: %w", lastErr)
-		}
-	}
-	return fmt.Errorf("audit sequence contention after %d attempts: %w", attempts, lastErr)
+	})
 }
 
 // isConstraintError recognizes duplicate-key / already-exists errors across dialects.
@@ -784,12 +880,19 @@ func isConstraintError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate") || strings.Contains(msg, "constraint")
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) && state.SQLState() == "23505" {
+		return true
+	}
+	return strings.Contains(msg, "unique constraint") || strings.Contains(msg, "duplicate key") || strings.Contains(msg, "duplicate entry")
 }
 
 // execRetryBusy retries transient SQLITE_BUSY/lock contention from a second
 // connection (a second process in all but name) before surfacing the error.
 func (s *Store) execRetryBusy(ctx context.Context, stmt string, args ...any) (stdsql.Result, error) {
+	if tx := s.transaction(ctx); tx != nil {
+		return tx.ExecContext(ctx, stmt, args...)
+	}
 	const attempts = 50
 	var res stdsql.Result
 	var err error
@@ -807,6 +910,9 @@ func (s *Store) execRetryBusy(ctx context.Context, stmt string, args ...any) (st
 
 // queryRetryBusy retries SELECTs that hit a transient write lock on SQLite.
 func (s *Store) queryRetryBusy(ctx context.Context, query string, args ...any) (*stdsql.Rows, error) {
+	if tx := s.transaction(ctx); tx != nil {
+		return tx.QueryContext(ctx, query, args...)
+	}
 	const attempts = 50
 	var rows *stdsql.Rows
 	var err error
@@ -824,6 +930,9 @@ func (s *Store) queryRetryBusy(ctx context.Context, query string, args ...any) (
 
 // scanRowRetryBusy retries a point lookup whose Scan hits a transient lock.
 func (s *Store) scanRowRetryBusy(ctx context.Context, dest any, query string, args ...any) error {
+	if tx := s.transaction(ctx); tx != nil {
+		return tx.QueryRowContext(ctx, query, args...).Scan(dest)
+	}
 	const attempts = 50
 	var err error
 	for i := 0; i < attempts; i++ {
@@ -860,8 +969,15 @@ func isBusyError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) {
+		switch state.SQLState() {
+		case "40001", "40P01", "55P03":
+			return true
+		}
+	}
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy") ||
-		strings.Contains(msg, "deadlock") || strings.Contains(msg, "lock timeout")
+		strings.Contains(msg, "deadlock") || strings.Contains(msg, "lock timeout") || strings.Contains(msg, "lock wait timeout")
 }
 
 // atomicUpsertStatement returns one statement for dialects with native upsert
@@ -872,14 +988,12 @@ func (s *Store) atomicUpsertStatement(base string) (string, bool) {
 	values := fmt.Sprintf(`(%s, %s, %s, %s)`, s.ph(1), s.ph(2), s.ph(3), s.ph(4))
 	switch s.opts.Dialect {
 	case DialectPostgres, DialectSQLite:
-		return fmt.Sprintf(`INSERT INTO %s (id, tenant_id, ref_key, payload) VALUES %s ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, ref_key=EXCLUDED.ref_key, payload=EXCLUDED.payload`, tbl, values), true
-	case DialectMySQL:
-		return fmt.Sprintf(`INSERT INTO %s (id, tenant_id, ref_key, payload) VALUES %s ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id), ref_key=VALUES(ref_key), payload=VALUES(payload)`, tbl, values), true
+		return fmt.Sprintf(`INSERT INTO %s AS existing (id, tenant_id, ref_key, payload) VALUES %s ON CONFLICT (id) DO UPDATE SET ref_key=EXCLUDED.ref_key, payload=EXCLUDED.payload WHERE existing.tenant_id=EXCLUDED.tenant_id`, tbl, values), true
 	case DialectSQLServer:
-		return fmt.Sprintf(`MERGE INTO %s AS T USING (SELECT %s AS id, %s AS tenant_id, %s AS ref_key, %s AS payload) AS S ON T.id=S.id WHEN MATCHED THEN UPDATE SET tenant_id=S.tenant_id, ref_key=S.ref_key, payload=S.payload WHEN NOT MATCHED THEN INSERT (id, tenant_id, ref_key, payload) VALUES (S.id, S.tenant_id, S.ref_key, S.payload);`,
+		return fmt.Sprintf(`MERGE INTO %s WITH (HOLDLOCK) AS T USING (SELECT %s AS id, %s AS tenant_id, %s AS ref_key, %s AS payload) AS S ON T.id=S.id AND CONVERT(VARBINARY(512),T.id)=CONVERT(VARBINARY(512),S.id) AND CONVERT(VARBINARY(512),T.tenant_id)=CONVERT(VARBINARY(512),S.tenant_id) WHEN MATCHED THEN UPDATE SET ref_key=S.ref_key, payload=S.payload WHEN NOT MATCHED THEN INSERT (id, tenant_id, ref_key, payload) VALUES (S.id, S.tenant_id, S.ref_key, S.payload);`,
 			tbl, s.ph(1), s.ph(2), s.ph(3), s.ph(4)), true
 	case DialectOracle:
-		return fmt.Sprintf(`MERGE INTO %s T USING (SELECT %s AS id, %s AS tenant_id, %s AS ref_key, %s AS payload FROM dual) S ON (T.id=S.id) WHEN MATCHED THEN UPDATE SET T.tenant_id=S.tenant_id, T.ref_key=S.ref_key, T.payload=S.payload WHEN NOT MATCHED THEN INSERT (id, tenant_id, ref_key, payload) VALUES (S.id, S.tenant_id, S.ref_key, S.payload)`,
+		return fmt.Sprintf(`MERGE INTO %s T USING (SELECT %s AS id, %s AS tenant_id, %s AS ref_key, %s AS payload FROM dual) S ON (T.id=S.id AND T.tenant_id=S.tenant_id) WHEN MATCHED THEN UPDATE SET T.ref_key=S.ref_key, T.payload=S.payload WHEN NOT MATCHED THEN INSERT (id, tenant_id, ref_key, payload) VALUES (S.id, S.tenant_id, S.ref_key, S.payload)`,
 			tbl, s.ph(1), s.ph(2), s.ph(3), s.ph(4)), true
 	default:
 		return "", false

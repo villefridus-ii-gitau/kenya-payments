@@ -7,7 +7,10 @@ import (
 	"context"
 	stdsql "database/sql"
 	"fmt"
+	"net/url"
 	"reflect"
+	"strings"
+	"time"
 
 	"github.com/kenya-payments/kenya-payments/audit"
 	"github.com/kenya-payments/kenya-payments/engine"
@@ -29,6 +32,8 @@ type Config struct {
 	AuditDBDialect sqlstore.Dialect
 	AuditDBDSN     string
 	AutoMigrate    bool
+	// Production requires transactional persistence and configured providers.
+	Production bool
 
 	STKProvider  gateway.STKProvider
 	B2CProvider  gateway.B2CProvider
@@ -51,17 +56,14 @@ type Config struct {
 	RefundProvider       gateway.RefundProvider
 	AirtelTxProvider     gateway.AirtelTransactionProvider
 
-	// MpesaWebhookSecret, when set, requires every M-Pesa STK webhook to carry
+	// MpesaWebhookSecret requires every M-Pesa webhook to carry
 	// either X-KP-Webhook-Token (shared secret) or X-KP-Webhook-Signature
 	// (HMAC-SHA256/SHA512 hex, optionally sha256=/sha512= prefixed).
 	MpesaWebhookSecret string
 	// APIAuthToken, when set, is required as `Authorization: Bearer <token>`
-	// on all mutating HTTP endpoints (payments, payouts, invoices, refunds,
-	// reconciliation and verify/run).
+	// on all financial HTTP endpoints. It grants access across tenants.
 	APIAuthToken string
-	// AllowUnauthenticatedMutations opts out of API authentication. It exists
-	// only for zero-config development (kp.NewMemoryClient); never enable it
-	// on an Internet-facing deployment.
+	// AllowUnauthenticatedMutations allows both reads and writes in development.
 	AllowUnauthenticatedMutations bool
 	// AllowUnauthenticatedWebhooks opts out of M-Pesa webhook authentication.
 	// It exists only for zero-config development (kp.NewMemoryClient); never
@@ -73,15 +75,16 @@ type Config struct {
 }
 
 type PaymentHub struct {
-	Store     store.Store
-	Audit     *audit.Logger
-	Ledger    *ledger.Service
-	Reconcile *reconcile.Service
-	Engine    *engine.Engine
+	Store      store.Store
+	Audit      *audit.Logger
+	Ledger     *ledger.Service
+	Reconcile  *reconcile.Service
+	Engine     *engine.Engine
+	Production bool
 	// CardSecret verifies card gateway webhook HMACs. Empty disables the
 	// endpoint (fail closed) rather than accepting unsigned deliveries.
 	CardSecret string
-	// APIAuthToken guards mutating HTTP endpoints. Empty means they are
+	// APIAuthToken guards financial HTTP endpoints. Empty means they are
 	// disabled unless AllowUnauthenticatedMutations was set.
 	APIAuthToken                  string
 	AllowUnauthenticatedMutations bool
@@ -134,9 +137,34 @@ func isNil(v any) bool {
 }
 
 func New(cfg Config) (*PaymentHub, error) {
+	if err := validateGatewayConfigs(cfg); err != nil {
+		return nil, err
+	}
+	if cfg.Production && (cfg.AllowUnauthenticatedMutations || cfg.AllowUnauthenticatedWebhooks || cfg.AuditDBDSN != "") {
+		return nil, fmt.Errorf("production requires authenticated requests and a single transactional payment and audit store")
+	}
+	if cfg.Production && cfg.Mpesa != nil {
+		if strings.TrimSpace(cfg.MpesaWebhookSecret) == "" {
+			return nil, fmt.Errorf("production M-Pesa requires MpesaWebhookSecret")
+		}
+		if isNil(cfg.STKProvider) {
+			callback, err := url.Parse(cfg.Mpesa.CallbackURL)
+			if strings.TrimSpace(cfg.Mpesa.Passkey) == "" || err != nil || callback.Scheme != "https" || callback.Hostname() == "" || callback.User != nil {
+				return nil, fmt.Errorf("production M-Pesa STK requires a passkey and HTTPS callback URL")
+			}
+		}
+	}
 	st := cfg.Store
 	if isNil(st) {
 		st = nil
+	}
+	if cfg.Production {
+		_, transactional := st.(store.AtomicTransactor)
+		_, reservable := st.(store.OperationReserver)
+		if !transactional || !reservable {
+			_ = st.Close()
+			return nil, fmt.Errorf("production requires a persistent store supporting transactions and operation reservations")
+		}
 	}
 	if st == nil {
 		switch {
@@ -175,15 +203,13 @@ func New(cfg Config) (*PaymentHub, error) {
 	}
 
 	if cfg.AutoMigrate {
-		if err := st.Migrate(context.Background()); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := st.Migrate(ctx)
+		cancel()
+		if err != nil {
 			_ = st.Close()
 			return nil, err
 		}
-	}
-
-	if err := validateGatewayConfigs(cfg); err != nil {
-		_ = st.Close()
-		return nil, err
 	}
 
 	mock := gateway.NewMockGateway()
@@ -198,7 +224,8 @@ func New(cfg Config) (*PaymentHub, error) {
 	}
 	stk, b2c, card := cfg.STKProvider, cfg.B2CProvider, cfg.CardProvider
 	caps := engine.Capabilities{
-		STKQuery: cfg.STKQueryProvider, C2B: cfg.C2BProvider, B2B: cfg.B2BProvider,
+		Production: cfg.Production,
+		STKQuery:   cfg.STKQueryProvider, C2B: cfg.C2BProvider, B2B: cfg.B2BProvider,
 		Reversal: cfg.ReversalProvider, Status: cfg.StatusProvider, Balance: cfg.BalanceProvider,
 		Airtel: cfg.AirtelProvider, Disbursement: cfg.DisbursementProvider,
 		Refund: cfg.RefundProvider, AirtelTx: cfg.AirtelTxProvider,
@@ -253,6 +280,10 @@ func New(cfg Config) (*PaymentHub, error) {
 		if airtelSecret == "" {
 			airtelSecret = cfg.Airtel.WebhookSecret
 		}
+		if cfg.Production && strings.TrimSpace(airtelSecret) == "" {
+			_ = st.Close()
+			return nil, fmt.Errorf("production Airtel requires a webhook secret")
+		}
 	}
 	if cfg.Mpesa != nil && cfg.Mpesa.ConsumerKey != "" {
 		mp := gateway.NewMpesaDaraja(*cfg.Mpesa)
@@ -305,7 +336,7 @@ func New(cfg Config) (*PaymentHub, error) {
 	rec := reconcile.NewService(st, aud)
 	eng := engine.NewWithCapabilities(st, led, aud, stk, b2c, card, caps)
 	return &PaymentHub{
-		Store: st, Audit: aud, Ledger: led, Reconcile: rec, Engine: eng,
+		Store: st, Audit: aud, Ledger: led, Reconcile: rec, Engine: eng, Production: cfg.Production,
 		CardSecret: cardSecret, MpesaWebhookSecret: cfg.MpesaWebhookSecret,
 		APIAuthToken: cfg.APIAuthToken, AllowUnauthenticatedMutations: cfg.AllowUnauthenticatedMutations,
 		AllowUnauthenticatedWebhooks: cfg.AllowUnauthenticatedWebhooks,

@@ -190,20 +190,6 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 		return nil, fmt.Errorf("rail %q is not supported for STK push", req.Rail)
 	}
 
-	// Serialize the check/provider/save sequence: two concurrent callers with
-	// the same idempotency key must not trigger two provider charges.
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if req.IdempotencyKey != "" {
-		ex, err := e.store.GetPaymentByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, err
-		}
-		if ex != nil {
-			return ex, nil
-		}
-	}
-
 	payID, err := randID("pay")
 	if err != nil {
 		return nil, err
@@ -213,40 +199,55 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 	if rail == store.RailAirtelMoney {
 		stkProvider = e.caps.Airtel
 	}
-	res, err := stkProvider.InitiateSTKPush(ctx, gateway.STKRequest{
-		TenantID: req.TenantID, PaymentID: payID, MSISDN: msisdn,
-		AmountKES: req.AmountCents / 100, AccountRef: req.OrderReference, Description: req.Description,
-	})
-	if err != nil {
+	if err := e.requireProvider(stkProvider); err != nil {
 		return nil, err
 	}
-	provider := res.Provider
-	if rail == store.RailAirtelMoney {
-		// The mock adapter reports "mpesa"; tag from the resolved rail so an
-		// Airtel payment is never reconciled as an M-Pesa payment.
-		provider = "airtel_money_ke"
+	if err := e.requireIdempotencyKey(req.IdempotencyKey); err != nil {
+		return nil, err
 	}
 	now := time.Now().UTC()
 	pi := &store.PaymentIntent{
 		ID: payID, TenantID: req.TenantID, IdempotencyKey: req.IdempotencyKey,
 		OrderReference: req.OrderReference, InvoiceID: req.InvoiceID,
-		Rail: rail, Provider: provider, Currency: "KES",
-		AmountCents: req.AmountCents, PlatformFeeBps: req.PlatformFeeBps,
+		Rail: rail, Currency: "KES", AmountCents: req.AmountCents, PlatformFeeBps: req.PlatformFeeBps,
 		PlatformFeeCents: fee, BeneficiaryCents: ben, BeneficiaryAccount: req.BeneficiaryAccount,
-		CustomerPhone: msisdn, CheckoutRequestID: res.CheckoutRequestID, MerchantRequestID: res.MerchantRequestID,
-		Status: store.StatusPending, CreatedAt: now, UpdatedAt: now, Metadata: req.Metadata,
+		CustomerPhone: msisdn, Status: store.StatusCreated, CreatedAt: now, UpdatedAt: now, Metadata: req.Metadata,
 	}
-	pi, err = e.savePaymentIdempotent(ctx, req.TenantID, req.IdempotencyKey, pi)
+	if rail == store.RailAirtelMoney {
+		pi.Provider = "airtel_money_ke"
+	}
+	unlock := e.dispatchLock()
+	defer unlock()
+	if existing, err := e.preparePayment(ctx, pi); err != nil || existing != nil {
+		return existing, err
+	}
+	res, err := stkProvider.InitiateSTKPush(ctx, gateway.STKRequest{
+		TenantID: req.TenantID, PaymentID: payID, MSISDN: msisdn,
+		AmountKES: req.AmountCents / 100, AccountRef: req.OrderReference, Description: req.Description,
+	})
 	if err != nil {
-		return nil, err
+		return nil, e.dispatchError(pi.ID, pi.IdempotencyKey != "", err)
 	}
-	if err := e.log(ctx, req.TenantID, "payment.stk.initiated", "payment", pi.ID, map[string]any{"amount_cents": pi.AmountCents, "order_ref": pi.OrderReference}); err != nil {
-		return nil, err
+	if res == nil || strings.TrimSpace(res.CheckoutRequestID) == "" {
+		return nil, fmt.Errorf("provider returned no checkout request ID")
 	}
-	return pi, nil
+	pi.Provider = res.Provider
+	if rail == store.RailAirtelMoney {
+		// The mock adapter reports "mpesa"; tag from the resolved rail so an
+		// Airtel payment is never reconciled as an M-Pesa payment.
+		pi.Provider = "airtel_money_ke"
+	}
+	pi.CheckoutRequestID, pi.MerchantRequestID = res.CheckoutRequestID, res.MerchantRequestID
+	return e.completePaymentDispatch(ctx, pi, "payment.stk.initiated")
 }
 
 func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) (*store.PaymentIntent, error) {
+	if err := e.requireProvider(e.card); err != nil {
+		return nil, err
+	}
+	if err := e.requireIdempotencyKey(req.IdempotencyKey); err != nil {
+		return nil, err
+	}
 	req.TenantID = strings.TrimSpace(req.TenantID)
 	req.Email = strings.TrimSpace(req.Email)
 	if req.TenantID == "" || !strings.Contains(req.Email, "@") || req.AmountCents <= 0 {
@@ -254,17 +255,6 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 	}
 	if err := validateFeeBps(req.PlatformFeeBps); err != nil {
 		return nil, err
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if req.IdempotencyKey != "" {
-		ex, err := e.store.GetPaymentByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, err
-		}
-		if ex != nil {
-			return ex, nil
-		}
 	}
 	cur := req.Currency
 	if cur == "" {
@@ -274,32 +264,62 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 	if err != nil {
 		return nil, err
 	}
-	res, err := e.card.InitCheckout(ctx, gateway.CardCheckoutRequest{
-		TenantID: req.TenantID, PaymentID: payID, Email: req.Email,
-		AmountCents: req.AmountCents, Currency: cur, Reference: req.OrderReference, CallbackURL: req.CallbackURL,
-	})
-	if err != nil {
-		return nil, err
-	}
 	fee, ben := money.SplitAmount(req.AmountCents, req.PlatformFeeBps)
 	now := time.Now().UTC()
 	pi := &store.PaymentIntent{
 		ID: payID, TenantID: req.TenantID, IdempotencyKey: req.IdempotencyKey,
 		OrderReference: req.OrderReference, InvoiceID: req.InvoiceID,
-		Rail: store.RailCard, Provider: res.Provider, Currency: cur,
+		Rail: store.RailCard, Currency: cur,
 		AmountCents: req.AmountCents, PlatformFeeBps: req.PlatformFeeBps,
 		PlatformFeeCents: fee, BeneficiaryCents: ben, BeneficiaryAccount: req.BeneficiaryAccount,
-		CustomerEmail: req.Email, CheckoutURL: res.CheckoutURL, CheckoutRequestID: res.Reference,
-		Status: store.StatusPending, CreatedAt: now, UpdatedAt: now,
+		CustomerEmail: req.Email, Status: store.StatusCreated, CreatedAt: now, UpdatedAt: now,
 	}
-	pi, err = e.savePaymentIdempotent(ctx, req.TenantID, req.IdempotencyKey, pi)
+	unlock := e.dispatchLock()
+	defer unlock()
+	if existing, err := e.preparePayment(ctx, pi); err != nil || existing != nil {
+		return existing, err
+	}
+	res, err := e.card.InitCheckout(ctx, gateway.CardCheckoutRequest{
+		TenantID: req.TenantID, PaymentID: payID, Email: req.Email,
+		AmountCents: req.AmountCents, Currency: cur, Reference: firstNonBlank(req.OrderReference, payID), CallbackURL: req.CallbackURL,
+	})
 	if err != nil {
-		return nil, err
+		return nil, e.dispatchError(pi.ID, pi.IdempotencyKey != "", err)
 	}
-	if err := e.log(ctx, req.TenantID, "payment.card.initiated", "payment", pi.ID, map[string]any{"amount_cents": pi.AmountCents}); err != nil {
-		return nil, err
+	if res == nil || strings.TrimSpace(res.Reference) == "" {
+		return nil, fmt.Errorf("provider returned no card checkout reference")
 	}
-	return pi, nil
+	pi.Provider, pi.CheckoutURL, pi.CheckoutRequestID = res.Provider, res.CheckoutURL, res.Reference
+	return e.completePaymentDispatch(ctx, pi, "payment.card.initiated")
+}
+
+func (e *Engine) completePaymentDispatch(ctx context.Context, pi *store.PaymentIntent, action string) (*store.PaymentIntent, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	pi.Status, pi.UpdatedAt = store.StatusPending, time.Now().UTC()
+	result := pi
+	err := e.update(ctx, func(ctx context.Context) error {
+		result = pi
+		if pi.IdempotencyKey != "" && e.reserver() != nil {
+			current, err := e.store.GetPayment(ctx, pi.TenantID, pi.ID)
+			if err != nil {
+				return err
+			}
+			if current.Status != store.StatusCreated {
+				current.CheckoutRequestID, current.MerchantRequestID = pi.CheckoutRequestID, pi.MerchantRequestID
+				current.Provider, current.UpdatedAt = pi.Provider, time.Now().UTC()
+				result = current
+			}
+		}
+		if err := e.store.SavePayment(ctx, result); err != nil {
+			return err
+		}
+		return e.log(ctx, pi.TenantID, action, "payment", pi.ID, map[string]any{"amount_cents": pi.AmountCents, "order_ref": pi.OrderReference})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w (id %s): %w", ErrOperationPending, pi.ID, err)
+	}
+	return result, nil
 }
 
 // HandleMpesaSTKCallback settles or fails an STK PaymentIntent with replay deduplication
@@ -309,24 +329,14 @@ func (e *Engine) HandleMpesaSTKCallback(ctx context.Context, rawBody []byte) (*s
 	if err != nil {
 		return nil, false, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	return updateWebhook(e, ctx, func(ctx context.Context) (*store.PaymentIntent, bool, error) {
+		return e.handleMpesaSTKCallback(ctx, parsed)
+	})
+}
 
-	// Include the outcome and receipt so a failure callback cannot poison the
-	// replay key for a later success, while exact redeliveries are still
-	// deduplicated.
+func (e *Engine) handleMpesaSTKCallback(ctx context.Context, parsed *gateway.ParsedSTKCallback) (*store.PaymentIntent, bool, error) {
+	// Include the outcome and receipt to distinguish exact redeliveries.
 	eventKey := fmt.Sprintf("mpesa_stk::%s::%d::%s", parsed.CheckoutRequestID, parsed.ResultCode, parsed.MpesaReceipt)
-	if dup, _ := e.store.HasWebhookEvent(ctx, "mpesa_stk", eventKey); dup {
-		pi, err := e.store.GetPaymentByCheckoutRequestID(ctx, parsed.CheckoutRequestID)
-		if err != nil {
-			return nil, true, err
-		}
-		if pi == nil {
-			return nil, true, store.ErrNotFound
-		}
-		return pi, true, nil
-	}
-
 	pi, err := e.store.GetPaymentByCheckoutRequestID(ctx, parsed.CheckoutRequestID)
 	if err != nil || pi == nil {
 		if err == nil {
@@ -334,7 +344,22 @@ func (e *Engine) HandleMpesaSTKCallback(ctx context.Context, rawBody []byte) (*s
 		}
 		return nil, false, err
 	}
+	if pi.Rail != store.RailMpesaSTK || (parsed.MerchantRequestID != "" && pi.MerchantRequestID != "" && parsed.MerchantRequestID != pi.MerchantRequestID) {
+		return nil, false, store.ErrNotFound
+	}
+	if dup, err := e.store.HasWebhookEvent(ctx, "mpesa_stk", eventKey); err != nil || dup {
+		return pi, dup, err
+	}
 	if pi.Status == store.StatusSucceeded {
+		if parsed.ResultCode == 0 && pi.ExternalRef == pi.CheckoutRequestID && parsed.MpesaReceipt != "" {
+			if err := validateCallbackAmount(pi.AmountCents, parsed.AmountKES); err != nil {
+				return nil, false, err
+			}
+			pi.ExternalRef, pi.UpdatedAt = parsed.MpesaReceipt, time.Now().UTC()
+			if err := e.store.SavePayment(ctx, pi); err != nil {
+				return nil, false, err
+			}
+		}
 		return pi, true, nil
 	}
 	if pi.Status == store.StatusRefunded || pi.Status == store.StatusReversed || pi.Status == store.StatusFailed {
@@ -376,14 +401,8 @@ func (e *Engine) HandleMpesaSTKCallback(ctx context.Context, rawBody []byte) (*s
 func (e *Engine) postSettlementLedger(ctx context.Context, pi *store.PaymentIntent) error {
 	// Settlement journals are keyed by payment ID; a retry after a partial
 	// failure must not post the same money movement twice.
-	existing, err := e.store.ListJournals(ctx, store.Filter{TenantID: pi.TenantID, RefID: pi.ID})
-	if err != nil {
+	if existing, err := e.findJournal(ctx, pi.TenantID, "payment", pi.ID); err != nil || existing != nil {
 		return err
-	}
-	for _, j := range existing {
-		if j != nil && j.ReferenceType == "payment" {
-			return nil
-		}
 	}
 	clearing := "mpesa_clearing"
 	if pi.Rail == store.RailCard {
@@ -401,16 +420,10 @@ func (e *Engine) postSettlementLedger(ctx context.Context, pi *store.PaymentInte
 	if pi.PlatformFeeCents > 0 {
 		lines = append(lines, store.LedgerLine{Account: "platform_fee_revenue", Currency: pi.Currency, CreditCents: pi.PlatformFeeCents})
 	}
-	if pi.BeneficiaryCents > 0 {
-		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, CreditCents: pi.BeneficiaryCents})
-	} else {
-		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, CreditCents: pi.AmountCents})
+	if beneficiary := pi.AmountCents - pi.PlatformFeeCents; beneficiary > 0 {
+		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, CreditCents: beneficiary})
 	}
-	_, err = e.ledger.PostJournal(ctx, pi.TenantID, "payment", pi.ID, "Settlement "+pi.ExternalRef, lines)
-	if errors.Is(err, store.ErrAlreadyExists) {
-		return nil // another process already posted this settlement
-	}
-	return err
+	return e.postJournalIdempotent(ctx, pi.TenantID, "payment", pi.ID, "Settlement "+pi.ExternalRef, lines)
 }
 
 // validateInvoiceCapacity rejects a settlement that would overpay its linked
@@ -552,11 +565,27 @@ func (e *Engine) RefundPayment(ctx context.Context, tenantID, paymentID, reason 
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	var payment *store.PaymentIntent
+	err := e.update(ctx, func(ctx context.Context) error {
+		var err error
+		payment, err = e.refundPayment(ctx, tenantID, paymentID, reason)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return payment, nil
+}
+
+func (e *Engine) refundPayment(ctx context.Context, tenantID, paymentID, reason string) (*store.PaymentIntent, error) {
 	pi, err := e.store.GetPayment(ctx, tenantID, paymentID)
 	if err != nil {
 		return nil, err
 	}
-	if pi.Status != store.StatusSucceeded {
+	if pi.Status == store.StatusRefunded {
+		return pi, nil
+	}
+	if pi.Status != store.StatusSucceeded || pi.ReversedCents != 0 {
 		return nil, fmt.Errorf("only succeeded payments can be refunded (status=%s)", pi.Status)
 	}
 	clearing := "mpesa_clearing"
@@ -575,10 +604,8 @@ func (e *Engine) RefundPayment(ctx context.Context, tenantID, paymentID, reason 
 	if pi.PlatformFeeCents > 0 {
 		lines = append(lines, store.LedgerLine{Account: "platform_fee_revenue", Currency: pi.Currency, DebitCents: pi.PlatformFeeCents})
 	}
-	if pi.BeneficiaryCents > 0 {
-		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, DebitCents: pi.BeneficiaryCents})
-	} else {
-		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, DebitCents: pi.AmountCents})
+	if beneficiary := pi.AmountCents - pi.PlatformFeeCents; beneficiary > 0 {
+		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, DebitCents: beneficiary})
 	}
 	if err := e.postJournalIdempotent(ctx, tenantID, "refund", pi.ID, "Refund "+reason, lines); err != nil {
 		return nil, err
@@ -597,6 +624,12 @@ func (e *Engine) RefundPayment(ctx context.Context, tenantID, paymentID, reason 
 }
 
 func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*store.Payout, error) {
+	if err := e.requireProvider(e.b2c); err != nil {
+		return nil, err
+	}
+	if err := e.requireIdempotencyKey(req.IdempotencyKey); err != nil {
+		return nil, err
+	}
 	req.TenantID, req.RecipientID = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.RecipientID)
 	if req.TenantID == "" || req.RecipientID == "" {
 		return nil, fmt.Errorf("tenant_id and recipient_id required")
@@ -611,65 +644,35 @@ func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*sto
 	if err != nil {
 		return nil, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if req.IdempotencyKey != "" {
-		ex, err := e.store.GetPayoutByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, err
-		}
-		if ex != nil {
-			return ex, nil
-		}
-	}
 	payoutID, err := randID("po")
 	if err != nil {
 		return nil, err
 	}
-	res, err := e.b2c.SendB2C(ctx, gateway.B2CRequest{
-		TenantID: req.TenantID, PayoutID: payoutID, MSISDN: msisdn,
-		AmountKES: (req.AmountCents + 50) / 100, Remarks: req.Remarks,
-	})
-	if err != nil {
-		return nil, err
-	}
-	src := req.SourceAccount
-	if src == "" {
-		src = "beneficiary:" + req.RecipientID
-	}
-	now := time.Now().UTC()
-	status, err := store.NormalizeStatus(res.Status)
-	if err != nil {
-		return nil, err
-	}
-	if status == "" {
-		status = store.StatusSucceeded
-	}
 	po := &store.Payout{
 		ID: payoutID, TenantID: req.TenantID, IdempotencyKey: req.IdempotencyKey,
 		RecipientID: req.RecipientID, RecipientName: req.RecipientName, RecipientPhone: msisdn,
-		SourceAccount: src, Currency: "KES", AmountCents: req.AmountCents,
-		Rail: store.RailMpesaSTK, Provider: res.Provider,
-		OriginatorConversationID: res.OriginatorConversationID, ExternalRef: res.ConversationID,
-		Status: status, Reason: req.Remarks, CreatedAt: now,
+		SourceAccount: firstNonBlank(req.SourceAccount, "beneficiary:"+req.RecipientID),
+		Currency:      "KES", AmountCents: req.AmountCents, Rail: store.RailMpesaSTK,
+		OriginatorConversationID: payoutID, Status: store.StatusCreated, Reason: req.Remarks, CreatedAt: time.Now().UTC(),
 	}
-	if status == store.StatusSucceeded {
-		po.CompletedAt = &now
+	unlock := e.dispatchLock()
+	defer unlock()
+	if existing, err := e.preparePayout(ctx, po); err != nil || existing != nil {
+		return existing, err
 	}
-	po, err = e.savePayoutIdempotent(ctx, req.TenantID, req.IdempotencyKey, po)
+	res, err := e.b2c.SendB2C(ctx, gateway.B2CRequest{
+		TenantID: req.TenantID, PayoutID: payoutID, MSISDN: msisdn,
+		AmountKES: req.AmountCents / 100, Remarks: req.Remarks,
+	})
 	if err != nil {
-		return nil, err
+		return nil, e.dispatchError(po.ID, true, err)
 	}
-	if err := e.postJournalIdempotent(ctx, req.TenantID, "payout", po.ID, "B2C payout "+po.RecipientID, []store.LedgerLine{
-		{Account: src, Currency: "KES", DebitCents: po.AmountCents},
-		{Account: "mpesa_b2c_float", Currency: "KES", CreditCents: po.AmountCents},
-	}); err != nil {
-		return nil, err
+	if res == nil {
+		return nil, fmt.Errorf("provider returned no payout response")
 	}
-	if err := e.log(ctx, req.TenantID, "payout.b2c.sent", "payout", po.ID, map[string]any{"recipient": po.RecipientID, "amount_cents": po.AmountCents}); err != nil {
-		return nil, err
-	}
-	return po, nil
+	po.Provider, po.ExternalRef = res.Provider, res.ConversationID
+	po.OriginatorConversationID = firstNonBlank(res.OriginatorConversationID, payoutID)
+	return e.completePayoutDispatch(ctx, po, res.Status, "payout.b2c.sent")
 }
 
 // GetLedgerTrialBalance is a convenience accessor for verifying postings.
@@ -705,40 +708,11 @@ func (e *Engine) log(ctx context.Context, tenantID, action, resType, resID strin
 func (e *Engine) postJournalIdempotent(ctx context.Context, tenantID, refType, refID, memo string, lines []store.LedgerLine) error {
 	_, err := e.ledger.PostJournal(ctx, tenantID, refType, refID, memo, lines)
 	if errors.Is(err, store.ErrAlreadyExists) {
-		return nil
+		if existing, lookupErr := e.findJournal(ctx, tenantID, refType, refID); lookupErr != nil || existing != nil {
+			return lookupErr
+		}
 	}
 	return err
-}
-
-// savePaymentIdempotent maps a database-level idempotency conflict (another
-// process won the race) to the already stored payment instead of returning a
-// confusing constraint error. The provider may still have been called by both
-// processes, but only one payment is ever persisted.
-func (e *Engine) savePaymentIdempotent(ctx context.Context, tenantID, key string, pi *store.PaymentIntent) (*store.PaymentIntent, error) {
-	err := e.store.SavePayment(ctx, pi)
-	if err == nil {
-		return pi, nil
-	}
-	if errors.Is(err, store.ErrAlreadyExists) && key != "" {
-		if existing, getErr := e.store.GetPaymentByIdempotencyKey(ctx, tenantID, key); getErr == nil && existing != nil {
-			return existing, nil
-		}
-	}
-	return nil, err
-}
-
-// savePayoutIdempotent is the payout equivalent of savePaymentIdempotent.
-func (e *Engine) savePayoutIdempotent(ctx context.Context, tenantID, key string, po *store.Payout) (*store.Payout, error) {
-	err := e.store.SavePayout(ctx, po)
-	if err == nil {
-		return po, nil
-	}
-	if errors.Is(err, store.ErrAlreadyExists) && key != "" {
-		if existing, getErr := e.store.GetPayoutByIdempotencyKey(ctx, tenantID, key); getErr == nil && existing != nil {
-			return existing, nil
-		}
-	}
-	return nil, err
 }
 
 // saveWebhookEvent is called only after a webhook's side effects have

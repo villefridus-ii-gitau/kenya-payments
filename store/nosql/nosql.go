@@ -1,6 +1,7 @@
 package nosql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -60,9 +61,8 @@ func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(p)
 	key := p.TenantID + "::" + p.ID
-	if err := s.col.Put(ctx, "payments", key, b); err != nil {
+	if err := s.putTenant(ctx, "payments", p.TenantID, p.ID, p); err != nil {
 		return err
 	}
 	if p.CheckoutRequestID != "" {
@@ -87,6 +87,9 @@ func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.Pay
 	var p store.PaymentIntent
 	if err := json.Unmarshal(b, &p); err != nil {
 		return nil, fmt.Errorf("corrupt stored record: %w", err)
+	}
+	if p.TenantID != tenantID || p.ID != id {
+		return nil, store.ErrNotFound
 	}
 	return &p, nil
 }
@@ -200,8 +203,7 @@ func (s *Store) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(inv)
-	return s.col.Put(ctx, "invoices", inv.TenantID+"::"+inv.ID, b)
+	return s.putTenant(ctx, "invoices", inv.TenantID, inv.ID, inv)
 }
 
 func (s *Store) GetInvoice(ctx context.Context, tenantID, id string) (*store.Invoice, error) {
@@ -214,6 +216,9 @@ func (s *Store) GetInvoice(ctx context.Context, tenantID, id string) (*store.Inv
 	var inv store.Invoice
 	if err := json.Unmarshal(b, &inv); err != nil {
 		return nil, fmt.Errorf("corrupt stored record: %w", err)
+	}
+	if inv.TenantID != tenantID || inv.ID != id {
+		return nil, store.ErrNotFound
 	}
 	return &inv, nil
 }
@@ -245,8 +250,7 @@ func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(p)
-	return s.col.Put(ctx, "payouts", p.TenantID+"::"+p.ID, b)
+	return s.putTenant(ctx, "payouts", p.TenantID, p.ID, p)
 }
 
 func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payout, error) {
@@ -259,6 +263,9 @@ func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payo
 	var p store.Payout
 	if err := json.Unmarshal(b, &p); err != nil {
 		return nil, fmt.Errorf("corrupt stored record: %w", err)
+	}
+	if p.TenantID != tenantID || p.ID != id {
+		return nil, store.ErrNotFound
 	}
 	return &p, nil
 }
@@ -306,8 +313,7 @@ func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(j)
-	return s.col.Put(ctx, "journals", j.TenantID+"::"+j.ID, b)
+	return s.putTenant(ctx, "journals", j.TenantID, j.ID, j)
 }
 
 func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.JournalEntry, error) {
@@ -356,7 +362,10 @@ func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(w)
+	b, err := json.Marshal(w)
+	if err != nil {
+		return err
+	}
 	return s.col.Put(ctx, "webhooks", w.Provider+"::"+w.EventKey, b)
 }
 
@@ -370,8 +379,7 @@ func (s *Store) SaveReconciliation(ctx context.Context, r *store.ReconciliationR
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(r)
-	return s.col.Put(ctx, "reconciliations", r.TenantID+"::"+r.ID, b)
+	return s.putTenant(ctx, "reconciliations", r.TenantID, r.ID, r)
 }
 
 func (s *Store) ListReconciliations(ctx context.Context, f store.Filter) ([]*store.ReconciliationReport, error) {
@@ -401,8 +409,7 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(entry)
-	return s.col.Put(ctx, "audit", entry.TenantID+"::"+entry.ID, b)
+	return s.putTenant(ctx, "audit", entry.TenantID, entry.ID, entry)
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
@@ -415,7 +422,12 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 	var out []*store.AuditEntry
 	for _, b := range rows {
 		var a store.AuditEntry
-		if json.Unmarshal(b, &a) == nil && (f.TenantID == "" || a.TenantID == f.TenantID) {
+		decoder := json.NewDecoder(bytes.NewReader(b))
+		decoder.UseNumber()
+		if err := decoder.Decode(&a); err != nil {
+			return nil, fmt.Errorf("corrupt stored audit record: %w", err)
+		}
+		if f.TenantID == "" || a.TenantID == f.TenantID {
 			out = append(out, &a)
 		}
 	}
@@ -432,6 +444,34 @@ func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEnt
 		return nil, nil
 	}
 	return list[len(list)-1], nil
+}
+
+// putTenant checks ambiguous legacy composite keys while the store mutex is held.
+func (s *Store) putTenant(ctx context.Context, collection, tenantID, id string, value any) error {
+	key := tenantID + "::" + id
+	if strings.Contains(tenantID, ":") || strings.Contains(id, ":") {
+		raw, err := s.col.Get(ctx, collection, key)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if len(raw) > 0 {
+			var identity struct {
+				TenantID string `json:"tenant_id"`
+				ID       string `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &identity); err != nil {
+				return fmt.Errorf("corrupt stored record: %w", err)
+			}
+			if identity.TenantID != tenantID || identity.ID != id {
+				return store.ErrAlreadyExists
+			}
+		}
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return s.col.Put(ctx, collection, key, raw)
 }
 
 type memCol struct {
@@ -515,9 +555,5 @@ func (s *Store) AppendAuditAtomic(ctx context.Context, entry *store.AuditEntry, 
 			return err
 		}
 	}
-	raw, err := json.Marshal(entry)
-	if err != nil {
-		return err
-	}
-	return s.col.Put(ctx, "audit", entry.TenantID+"::"+entry.ID, raw)
+	return s.putTenant(ctx, "audit", entry.TenantID, entry.ID, entry)
 }

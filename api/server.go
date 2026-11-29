@@ -5,13 +5,13 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -37,9 +37,10 @@ const maxSafeRequestBodyBytes int64 = math.MaxInt64 - 1
 // MountOptions controls how the API is attached to a host mux.
 type MountOptions struct {
 	Prefix string
+	// WebhookTenantID assigns provider callbacks on this mount to a tenant.
+	WebhookTenantID string
 	// Middleware is applied inside the prefix and runs before every handler.
-	// Use it for authentication, rate limiting, CORS or request logging; the
-	// core API deliberately performs no authentication of its own.
+	// Use it for authentication, rate limiting, CORS or request logging.
 	Middleware func(http.Handler) http.Handler
 	// MaxRequestBodyBytes overrides the 1 MiB default when positive.
 	MaxRequestBodyBytes int64
@@ -50,6 +51,8 @@ type ServerOptions struct {
 	// MaxRequestBodyBytes overrides the 1 MiB default when positive.
 	MaxRequestBodyBytes int64
 	Middleware          func(http.Handler) http.Handler
+	// WebhookTenantID binds C2B, B2C, reversal and Airtel callbacks to a tenant.
+	WebhookTenantID string
 }
 
 type Server struct {
@@ -94,6 +97,7 @@ func Mount(mux *http.ServeMux, hub *payments.PaymentHub, opts MountOptions) (srv
 	}
 	srv = NewServerWithOptions(hub, ServerOptions{
 		Middleware: opts.Middleware, MaxRequestBodyBytes: opts.MaxRequestBodyBytes,
+		WebhookTenantID: opts.WebhookTenantID,
 	})
 	prefix := routes.NormalizePrefix(opts.Prefix)
 	// ServeMux panics on duplicate/conflicting patterns. Mount returns an error
@@ -174,13 +178,24 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 	writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 }
 
-// getOnly rejects writes to read-only endpoints with 405 instead of silently
-// returning data, which could make a caller believe a mutation succeeded.
 // providerStatus maps upstream failures to gateway status codes so callers can
 // distinguish "your request was invalid" from "the payment provider failed".
 func providerStatus(err error) int {
+	if errors.Is(err, engine.ErrProviderUnavailable) {
+		return http.StatusServiceUnavailable
+	}
+	if errors.Is(err, engine.ErrOperationPending) || errors.Is(err, engine.ErrIdempotencyConflict) {
+		return http.StatusConflict
+	}
 	var pe *gateway.ProviderError
 	if !errors.As(err, &pe) {
+		var transportErr *url.Error
+		if errors.As(err, &transportErr) {
+			if transportErr.Timeout() {
+				return http.StatusGatewayTimeout
+			}
+			return http.StatusBadGateway
+		}
 		return 0
 	}
 	if pe.StatusCode == http.StatusRequestTimeout || pe.StatusCode == http.StatusGatewayTimeout {
@@ -191,32 +206,41 @@ func providerStatus(err error) int {
 
 type authenticatedKey struct{}
 
-// WithAuthenticated marks a request as authenticated by host middleware. Core
-// mutation guards trust only this context value, which an external caller
-// cannot spoof by sending a header.
-func WithAuthenticated(r *http.Request) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), authenticatedKey{}, true))
+type principal struct {
+	tenantID   string
+	allTenants bool
 }
 
-// authorizedWrite guards every endpoint that changes money or writes data.
-// The core API has no authentication of its own, so unconfigured mutation
-// endpoints fail closed; integrators set Config.APIAuthToken, install their
-// own Middleware, or explicitly opt out for local development.
-func (s *Server) authorizedWrite(w http.ResponseWriter, r *http.Request) bool {
-	if r.Context().Value(authenticatedKey{}) == true {
-		return true // host middleware already authenticated the caller
+// WithAuthenticated grants access to all tenants. Use it from trusted middleware
+// after authenticating an administrator or a service with equivalent privileges.
+func WithAuthenticated(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), authenticatedKey{}, principal{allTenants: true}))
+}
+
+// WithAuthenticatedTenant grants access only to the authenticated tenant.
+// Middleware must derive the tenant from a trusted identity.
+func WithAuthenticatedTenant(r *http.Request, tenantID string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), authenticatedKey{}, principal{tenantID: strings.TrimSpace(tenantID)}))
+}
+
+func (s *Server) authorizeAPI(w http.ResponseWriter, r *http.Request) bool {
+	if p, ok := r.Context().Value(authenticatedKey{}).(principal); ok {
+		if p.allTenants || p.tenantID != "" {
+			return true
+		}
+		writeError(w, http.StatusForbidden, "tenant access denied")
+		return false
 	}
 	token := s.Hub.APIAuthToken
 	if token == "" {
 		if s.Hub.AllowUnauthenticatedMutations {
 			return true
 		}
-		writeError(w, http.StatusServiceUnavailable, "mutating endpoints require Config.APIAuthToken or host middleware")
+		writeError(w, http.StatusServiceUnavailable, "financial endpoints require Config.APIAuthToken or host middleware")
 		return false
 	}
-	provided := []byte(r.Header.Get("Authorization"))
-	want := []byte("Bearer " + token)
-	if subtle.ConstantTimeCompare(provided, want) == 1 {
+	scheme, provided, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	if strings.EqualFold(scheme, "Bearer") && gateway.VerifySharedSecret(token, provided) {
 		return true
 	}
 	w.Header().Set("WWW-Authenticate", "Bearer")
@@ -224,15 +248,40 @@ func (s *Server) authorizedWrite(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// requireTenant prevents a read endpoint from silently returning every
-// tenant's financial records when the caller forgets tenant_id.
-func requireTenant(w http.ResponseWriter, r *http.Request) (string, bool) {
-	tenant := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
-	if tenant == "" {
+func authorizeTenant(w http.ResponseWriter, r *http.Request, tenantID string) bool {
+	if tenantID == "" {
 		writeError(w, http.StatusBadRequest, "tenant_id is required")
-		return "", false
+		return false
 	}
-	return tenant, true
+	if p, ok := r.Context().Value(authenticatedKey{}).(principal); ok && !p.allTenants && p.tenantID != tenantID {
+		writeError(w, http.StatusForbidden, "tenant access denied")
+		return false
+	}
+	return true
+}
+
+func (s *Server) authorizeOperator(w http.ResponseWriter, r *http.Request) bool {
+	if !s.authorizeAPI(w, r) {
+		return false
+	}
+	if p, ok := r.Context().Value(authenticatedKey{}).(principal); ok && !p.allTenants {
+		writeError(w, http.StatusForbidden, "operator access required")
+		return false
+	}
+	return true
+}
+
+func (s *Server) requireTenant(w http.ResponseWriter, r *http.Request) (string, bool) {
+	tenantID := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	return tenantID, s.authorizeAPI(w, r) && authorizeTenant(w, r, tenantID)
+}
+
+func (s *Server) decodeTenantJSON(w http.ResponseWriter, r *http.Request, dst any, tenantID *string) bool {
+	if !s.decodeJSON(w, r, dst) {
+		return false
+	}
+	*tenantID = strings.TrimSpace(*tenantID)
+	return authorizeTenant(w, r, *tenantID)
 }
 
 func getOnly(next http.HandlerFunc) http.HandlerFunc {
@@ -297,11 +346,11 @@ func (s *Server) handleSTKPush(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if !s.authorizedWrite(w, r) {
+	if !s.authorizeAPI(w, r) {
 		return
 	}
 	var req engine.STKPushRequest
-	if !s.decodeJSON(w, r, &req) {
+	if !s.decodeTenantJSON(w, r, &req, &req.TenantID) {
 		return
 	}
 	pi, err := s.Hub.Engine.InitiateSTKPush(r.Context(), req)
@@ -324,11 +373,11 @@ func (s *Server) handleCardInit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if !s.authorizedWrite(w, r) {
+	if !s.authorizeAPI(w, r) {
 		return
 	}
 	var req engine.CardInitRequest
-	if !s.decodeJSON(w, r, &req) {
+	if !s.decodeTenantJSON(w, r, &req, &req.TenantID) {
 		return
 	}
 	pi, err := s.Hub.Engine.InitiateCardCheckout(r.Context(), req)
@@ -344,7 +393,7 @@ func (s *Server) handleCardInit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePaymentsList(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
@@ -380,20 +429,20 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "payment id required")
 		return
 	}
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
 	if len(parts) == 1 && r.Method == http.MethodGet {
 		pi, err := s.Hub.Store.GetPayment(r.Context(), tenantID, parts[0])
 		if err != nil {
-			writeError(w, http.StatusNotFound, err.Error())
+			writeLookupError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, pi)
 		return
 	}
-	if len(parts) == 1 && r.Method != http.MethodGet {
+	if len(parts) == 1 {
 		w.Header().Set("Allow", http.MethodGet)
 		writeError(w, http.StatusMethodNotAllowed, "GET required")
 		return
@@ -404,9 +453,6 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 2 && parts[1] == "refund" && r.Method == http.MethodPost {
-		if !s.authorizedWrite(w, r) {
-			return
-		}
 		var body struct {
 			TenantID string `json:"tenant_id"`
 			Reason   string `json:"reason"`
@@ -414,12 +460,9 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 		if !s.decodeJSON(w, r, &body) {
 			return
 		}
-		if body.TenantID != "" {
-			if tenantID != body.TenantID {
-				writeError(w, http.StatusBadRequest, "conflicting tenant_id in query and body")
-				return
-			}
-			tenantID = body.TenantID
+		if bodyTenant := strings.TrimSpace(body.TenantID); bodyTenant != "" && bodyTenant != tenantID {
+			writeError(w, http.StatusBadRequest, "conflicting tenant_id in query and body")
+			return
 		}
 		pi, err := s.Hub.Engine.RefundPayment(r.Context(), tenantID, parts[0], body.Reason)
 		if err != nil {
@@ -434,8 +477,8 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
-	case http.MethodGet:
-		tenantID, ok := requireTenant(w, r)
+	case http.MethodGet, http.MethodHead:
+		tenantID, ok := s.requireTenant(w, r)
 		if !ok {
 			return
 		}
@@ -446,11 +489,11 @@ func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"invoices": list})
 	case http.MethodPost:
-		if !s.authorizedWrite(w, r) {
+		if !s.authorizeAPI(w, r) {
 			return
 		}
 		var req engine.CreateInvoiceRequest
-		if !s.decodeJSON(w, r, &req) {
+		if !s.decodeTenantJSON(w, r, &req, &req.TenantID) {
 			return
 		}
 		inv, err := s.Hub.Engine.CreateInvoice(r.Context(), req)
@@ -460,19 +503,20 @@ func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusCreated, inv)
 	default:
+		w.Header().Set("Allow", "GET, HEAD, POST")
 		writeError(w, http.StatusMethodNotAllowed, "GET or POST required")
 	}
 }
 
 func (s *Server) handleInvoiceItem(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
 	id := strings.Trim(strings.TrimPrefix(r.URL.Path, routes.PathInvoices+"/"), "/")
 	inv, err := s.Hub.Store.GetInvoice(r.Context(), tenantID, id)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeLookupError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, inv)
@@ -483,11 +527,11 @@ func (s *Server) handleB2CPayout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if !s.authorizedWrite(w, r) {
+	if !s.authorizeOperator(w, r) {
 		return
 	}
 	var req engine.PayoutRequest
-	if !s.decodeJSON(w, r, &req) {
+	if !s.decodeTenantJSON(w, r, &req, &req.TenantID) {
 		return
 	}
 	po, err := s.Hub.Engine.InitiateB2CPayout(r.Context(), req)
@@ -506,7 +550,7 @@ func (s *Server) handleB2CPayout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePayoutsList(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
@@ -519,7 +563,7 @@ func (s *Server) handlePayoutsList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLedgerJournals(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
@@ -534,7 +578,7 @@ func (s *Server) handleLedgerJournals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLedgerBalance(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
@@ -552,7 +596,7 @@ func (s *Server) handleLedgerBalance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLedgerTrialBalance(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
@@ -570,7 +614,7 @@ func (s *Server) handleReconcile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if !s.authorizedWrite(w, r) {
+	if !s.authorizeAPI(w, r) {
 		return
 	}
 	var body struct {
@@ -578,7 +622,7 @@ func (s *Server) handleReconcile(w http.ResponseWriter, r *http.Request) {
 		Provider string                    `json:"provider"`
 		Lines    []reconcile.StatementLine `json:"lines"`
 	}
-	if !s.decodeJSON(w, r, &body) {
+	if !s.decodeTenantJSON(w, r, &body, &body.TenantID) {
 		return
 	}
 	rep, err := s.Hub.Reconcile.Reconcile(r.Context(), body.TenantID, body.Provider, body.Lines)
@@ -634,7 +678,7 @@ func (s *Server) handleCardWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
@@ -647,7 +691,7 @@ func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := requireTenant(w, r)
+	tenantID, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
@@ -664,7 +708,11 @@ func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	if !s.authorizedWrite(w, r) {
+	if !s.authorizeAPI(w, r) {
+		return
+	}
+	if !s.Hub.AllowUnauthenticatedMutations || !s.Hub.AllowUnauthenticatedWebhooks {
+		writeError(w, http.StatusNotFound, "verification runs are available in development mode")
 		return
 	}
 	var body struct {
@@ -673,7 +721,12 @@ func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSON(w, r, &body) {
 		return
 	}
-	rep, err := verify.NewRunner(verify.Options{Handler: s, Hub: s.Hub, TenantID: body.TenantID}).RunAll(r.Context())
+	if p, ok := r.Context().Value(authenticatedKey{}).(principal); ok && !p.allTenants && !authorizeTenant(w, r, strings.TrimSpace(body.TenantID)) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	rep, err := verify.RunMock(ctx, strings.TrimSpace(body.TenantID), s.Hub, func(hub *payments.PaymentHub) http.Handler { return NewServer(hub) })
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -683,6 +736,7 @@ func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(ui.IndexHTML))
 }
@@ -723,5 +777,26 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
+	switch status {
+	case http.StatusInternalServerError:
+		msg = "internal server error"
+	case http.StatusBadGateway:
+		msg = "payment provider request failed"
+	case http.StatusGatewayTimeout:
+		msg = "payment provider request timed out"
+	case http.StatusConflict:
+		// Recovery identifiers remain visible through authorized payment listings.
+		if strings.HasPrefix(msg, engine.ErrOperationPending.Error()) {
+			msg = engine.ErrOperationPending.Error()
+		}
+	}
 	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func writeLookupError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, store.ErrNotFound.Error())
+		return
+	}
+	writeError(w, http.StatusInternalServerError, "")
 }

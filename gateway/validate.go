@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -13,11 +14,22 @@ import (
 // the first payment request.
 
 func validEndpoint(raw, field string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("%s must be an absolute http(s) URL (got %q)", field, raw)
+	u, err := url.Parse(raw)
+	if err != nil || !validProviderURL(u) {
+		return fmt.Errorf("%s requires an HTTPS URL or a loopback HTTP URL without credentials", field)
 	}
 	return nil
+}
+
+func validProviderURL(u *url.URL) bool {
+	if u == nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	return u.Scheme == "http" && err == nil && ip.Unmap().IsLoopback()
 }
 
 func (c MpesaConfig) Validate() error {

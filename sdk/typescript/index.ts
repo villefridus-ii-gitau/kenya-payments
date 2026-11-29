@@ -303,6 +303,7 @@ export class KenyaPaymentsClient {
         method,
         headers,
         body: payload === undefined ? undefined : JSON.stringify(payload),
+        redirect: 'error',
         signal: controller.signal,
       });
       const text = await this.readBoundedBody(res);
