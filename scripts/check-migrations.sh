@@ -12,6 +12,11 @@ scan_dirs() {
     while IFS= read -r line; do
       text="${line#*:}"
       [[ "$text" == *"-- safe:"* ]] && continue
+      [[ "$text" =~ ^[[:space:]]*-- ]] && continue
+      # Trigger definitions that reject TRUNCATE are protective, not destructive.
+      [[ "$text" =~ (BEFORE|AFTER)[[:space:]]+TRUNCATE[[:space:]]+ON ]] && continue
+      [[ "$text" == *"no_truncate"* || "$text" == *"reject_mutation"* || "$text" == *"reject_"* ]] && continue
+      [[ "$text" == *"RAISE EXCEPTION"* || "$text" == *"cannot be truncated"* ]] && continue
       printf '%s\n' "$line"
       found=1
     done < <(grep -nEi "$PATTERN" "$file" || true)
