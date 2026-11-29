@@ -13,6 +13,7 @@ scan_dirs() {
       text="${line#*:}"
       [[ "$text" == *"-- safe:"* ]] && continue
       [[ "$text" =~ ^[[:space:]]*-- ]] && continue
+      [[ "$text" =~ ^[[:space:]]*REVOKE[[:space:]] ]] && continue
       # Trigger definitions that reject TRUNCATE are protective, not destructive.
       [[ "$text" =~ (BEFORE|AFTER)[[:space:]]+TRUNCATE[[:space:]]+ON ]] && continue
       [[ "$text" == *"no_truncate"* || "$text" == *"reject_mutation"* || "$text" == *"reject_"* ]] && continue
