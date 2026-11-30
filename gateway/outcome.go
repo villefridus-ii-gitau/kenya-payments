@@ -24,7 +24,7 @@ const (
 	// insufficient funds). Retrying the same request cannot change the outcome.
 	KindBusiness
 	// KindTransient is an infrastructure failure (timeout, 5xx, throttling) for
-	// which a retry with the same idempotency key is appropriate.
+	// for which retry eligibility depends on whether the provider deduplicates.
 	KindTransient
 	// KindUnknown is deliberately fail-closed: callers should not retry.
 	KindUnknown
@@ -45,7 +45,8 @@ func (k FailureKind) String() string {
 
 // FailureClass pairs a kind with whether retrying is safe. Business and
 // unknown failures are never retried; transient failures are retryable when
-// the caller supplies a stable idempotency key.
+// the provider guarantees deduplication for the supplied key. A local
+// reservation alone does not make an ambiguous external dispatch repeatable.
 type FailureClass struct {
 	Kind       FailureKind
 	Retryable  bool

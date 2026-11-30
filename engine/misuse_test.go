@@ -8,11 +8,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/audit"
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/money"
-	"github.com/kenya-payments/kenya-payments/store"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
+	"github.com/mwangigitau/kenya-payments/audit"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
 )
 
 func TestEngineRejectsMisusedRequests(t *testing.T) {

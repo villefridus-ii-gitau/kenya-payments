@@ -51,6 +51,7 @@ type PaymentIntent struct {
 	PaidAt             *time.Time     `json:"paid_at,omitempty"`
 	RefundedAt         *time.Time     `json:"refunded_at,omitempty"`
 	ReversedCents      int64          `json:"reversed_cents,omitempty"` // cumulative partial reversals/refunds
+	PendingReversalID  string         `json:"pending_reversal_id,omitempty"`
 	CreatedAt          time.Time      `json:"created_at"`
 	UpdatedAt          time.Time      `json:"updated_at"`
 	Metadata           map[string]any `json:"metadata,omitempty"`

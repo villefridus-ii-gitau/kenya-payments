@@ -6,9 +6,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/api"
-	"github.com/kenya-payments/kenya-payments/payments"
-	"github.com/kenya-payments/kenya-payments/routes"
+	"github.com/mwangigitau/kenya-payments/api"
+	"github.com/mwangigitau/kenya-payments/payments"
+	"github.com/mwangigitau/kenya-payments/routes"
 )
 
 func TestMpesaWebhooksFailClosedByDefault(t *testing.T) {

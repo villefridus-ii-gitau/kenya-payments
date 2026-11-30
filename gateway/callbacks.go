@@ -59,7 +59,8 @@ func ParseC2BCallback(raw []byte) (*C2BCallback, error) {
 	if amountRaw == "" {
 		amountRaw = jsonAmountString(in.TransAmountNum)
 	}
-	if in.TransID == "" && amountRaw == "" {
+	in.TransID = strings.TrimSpace(in.TransID)
+	if in.TransID == "" || amountRaw == "" {
 		return nil, fmt.Errorf("missing TransID/TransAmount in C2B callback")
 	}
 	amount, err := parseProviderAmount(amountRaw)
@@ -68,7 +69,7 @@ func ParseC2BCallback(raw []byte) (*C2BCallback, error) {
 	}
 	balance, _ := parseKESAmountToCents(jsonAmountString(in.OrgAccountBalance))
 	kind := "Confirmation"
-	if strings.EqualFold(in.CallbackType, "Validation") || strings.Contains(strings.ToLower(string(payload)), "validation") {
+	if strings.EqualFold(strings.TrimSpace(in.CallbackType), "Validation") {
 		kind = "Validation"
 	}
 	return &C2BCallback{
@@ -99,6 +100,27 @@ func (r *ResultCallback) Param(key string) string {
 		return ""
 	}
 	return r.ResultParameters[key]
+}
+
+// AmountCents reads any reported amount and rejects conflicting aliases.
+func (r *ResultCallback) AmountCents(keys ...string) (int64, bool, error) {
+	if r == nil {
+		return 0, false, nil
+	}
+	var amount int64
+	present := false
+	for _, key := range keys {
+		raw, ok := r.ResultParameters[key]
+		if !ok {
+			continue
+		}
+		cents, err := parseProviderAmount(raw)
+		if err != nil || present && amount != cents {
+			return 0, true, fmt.Errorf("invalid or conflicting provider result amount")
+		}
+		amount, present = cents, true
+	}
+	return amount, present, nil
 }
 
 // Succeeded reports whether the asynchronous result has code 0.

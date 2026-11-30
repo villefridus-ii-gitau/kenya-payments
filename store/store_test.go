@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/store"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
-	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
-	_ "github.com/kenya-payments/kenya-payments/store/sql/drivers"
+	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
+	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
+	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
 )
 
 func runStoreSuite(t *testing.T, st store.Store) {
@@ -57,8 +57,8 @@ func TestPaymentStoresSharedDedicatedSplitNoSQL(t *testing.T) {
 	shared, _ := sqlstore.NewFromStdDB(hostDB, sqlstore.Options{Dialect: sqlstore.DialectSQLite, TablePrefix: "kp_"})
 	runStoreSuite(t, shared)
 	tables, _ := shared.DiscoverTables(ctx)
-	if len(tables) != 8 {
-		t.Fatalf("expected 8 tables (orders + 7 kp_*), got %v", tables)
+	if len(tables) != 10 {
+		t.Fatalf("expected 10 tables (orders + 9 kp_*), got %v", tables)
 	}
 
 	ded, _ := sqlstore.Open(sqlstore.DialectSQLite, filepath.Join(tmp, "ded.db"), sqlstore.Options{})

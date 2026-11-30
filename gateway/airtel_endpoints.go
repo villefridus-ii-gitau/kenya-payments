@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/kenya-payments/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/money"
 )
 
 // AirtelTransactionStatus is the normalized result of an Airtel transaction query.
@@ -110,6 +110,8 @@ func (a *AirtelMoney) QueryBalance(ctx context.Context, msisdn string) (*AirtelB
 }
 
 type AirtelRefundRequest struct {
+	IdempotencyKey        string `json:"idempotency_key,omitempty"`
+	ReferenceID           string `json:"-"`
 	TenantID              string `json:"tenant_id"`
 	OriginalTransactionID string `json:"original_transaction_id"`
 	AmountCents           int64  `json:"amount_cents"`
@@ -132,9 +134,13 @@ func (a *AirtelMoney) Refund(ctx context.Context, req AirtelRefundRequest) (*Air
 	if req.AmountCents <= 0 {
 		return nil, fmt.Errorf("positive refund amount is required")
 	}
-	ref, err := uuid4()
-	if err != nil {
-		return nil, err
+	ref := req.ReferenceID
+	if ref == "" {
+		var err error
+		ref, err = NewAirtelReference()
+		if err != nil {
+			return nil, err
+		}
 	}
 	payload := map[string]any{
 		"transaction": map[string]any{
@@ -159,6 +165,10 @@ func (a *AirtelMoney) Refund(ctx context.Context, req AirtelRefundRequest) (*Air
 		Status: "pending", AmountCents: req.AmountCents,
 	}, nil
 }
+
+// NewAirtelReference generates a stable request ID for a caller to persist
+// before dispatching an Airtel operation.
+func NewAirtelReference() (string, error) { return uuid4() }
 
 // Reverse is an alias for Refund so Airtel satisfies reversal-oriented callers.
 func (a *AirtelMoney) Reverse(ctx context.Context, req AirtelRefundRequest) (*AirtelRefundResponse, error) {

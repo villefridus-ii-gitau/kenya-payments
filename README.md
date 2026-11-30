@@ -11,8 +11,12 @@ Before accepting live traffic, review [Deployment and operations](docs/architect
 ### The shortest possible example
 
 ```bash
-go get github.com/kenya-payments/kenya-payments
+go get github.com/mwangigitau/kenya-payments
 ```
+
+The module path matches the `mwangigitau/kenya-payments` repository. Update
+imports from `github.com/kenya-payments/kenya-payments` when upgrading an
+application that used the former path.
 
 ```go
 package main
@@ -22,7 +26,7 @@ import (
     "fmt"
     "log"
 
-    kp "github.com/kenya-payments/kenya-payments"
+    kp "github.com/mwangigitau/kenya-payments"
 )
 
 func main() {
@@ -62,7 +66,7 @@ The module root is the public API. Import it once and use the exported functions
 and the `Client` facade — no need to know the internal package layout:
 
 ```go
-import kp "github.com/kenya-payments/kenya-payments"
+import kp "github.com/mwangigitau/kenya-payments"
 
 // Stateless helpers.
 phone, err := kp.NormalizePhone("0712345678") // "254712345678"
@@ -93,7 +97,7 @@ kp.Mount(mux, client.Hub, kp.MountOptions{Prefix: "/api/payments"})
 
 `NewMemoryClient` uses the in-memory adapter; for PostgreSQL/MySQL/SQLite pass
 `kp.Config{Dialect: kp.DialectSQLite, DSN: "payments.db", AutoMigrate: true}` and
-import `_ "github.com/kenya-payments/kenya-payments/store/sql/drivers"`.
+import `_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"`.
 All root types are Go aliases of the internal types, so they interoperate with
 the granular packages (`gateway`, `ledger`, `store`, …) when needed. See
 [`example_test.go`](example_test.go) for runnable examples.
@@ -128,7 +132,8 @@ go build -o bin/kenya-payments ./cli
 ## Security, performance, and portability
 
 - Financial HTTP reads and writes require authentication. Use the operator bearer token for trusted services and tenant-scoped host middleware for tenant users. Provider webhooks authenticate separately. See the [HTTP reference](docs/api-and-cli.md#how-http-requests-work).
-- SQL stores reserve idempotency keys before dispatch. Uncertain provider outcomes keep their reservation until reconciled. SQL settlement groups the payment, invoice, journal, and audit writes in one transaction when they share a database.
+- SQL stores reserve idempotency keys before dispatch. Uncertain outcomes keep their reservation until reconciled. Daraja B2B and reversal accounting waits for provider confirmation. [Provider workflows](docs/mpesa-daraja-and-rails.md#settlement-coverage)
+- Paystack checkout and signed charge settlement are available through `CardConfig.Paystack`. Generic card adapters can keep their own settlement flow. [Card configuration](docs/mpesa-daraja-and-rails.md#paystack-checkout-and-settlement)
 - Provider clients require TLS 1.2 or newer for remote connections and reject redirects. API JSON requests and provider responses have a 1 MiB default limit.
 - SQL lists decode rows incrementally. Journal reference and idempotency lookups use database indexes. `go test ./store -bench BenchmarkPaymentLookup` measures payment lookup performance.
 - The bundled PostgreSQL, MySQL, and SQLite drivers are pure Go. CI checks CGO-free builds on Linux, macOS, and Windows targets. SQL Server and Oracle use external drivers. See the [database support notes](docs/architecture.md).

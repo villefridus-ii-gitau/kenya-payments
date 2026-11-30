@@ -15,15 +15,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/engine"
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/money"
-	"github.com/kenya-payments/kenya-payments/payments"
-	"github.com/kenya-payments/kenya-payments/reconcile"
-	"github.com/kenya-payments/kenya-payments/routes"
-	"github.com/kenya-payments/kenya-payments/store"
-	"github.com/kenya-payments/kenya-payments/ui"
-	"github.com/kenya-payments/kenya-payments/verify"
+	"github.com/mwangigitau/kenya-payments/engine"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/payments"
+	"github.com/mwangigitau/kenya-payments/reconcile"
+	"github.com/mwangigitau/kenya-payments/routes"
+	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/ui"
+	"github.com/mwangigitau/kenya-payments/verify"
 )
 
 // defaultMaxRequestBodyBytes bounds request bodies (1 MiB). A generous limit
@@ -662,6 +662,24 @@ func (s *Server) handleCardWebhook(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.Hub.PaystackWebhook != nil {
+		tenantID, ok := s.webhookTenant(w, r)
+		if !ok {
+			return
+		}
+		payment, replayed, err := s.Hub.HandlePaystackCallback(r.Context(), tenantID, raw,
+			strings.Join(r.Header.Values("Paystack-Signature"), ","), r.Header.Get("X-Paystack-Signature"))
+		if err != nil {
+			if errors.Is(err, gateway.ErrInvalidWebhookSignature) {
+				writeError(w, http.StatusUnauthorized, gateway.ErrInvalidWebhookSignature.Error())
+				return
+			}
+			writeError(w, railStatus(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "processed": payment != nil, "replayed": replayed})
+		return
+	}
 	sig := r.Header.Get("X-Paystack-Signature")
 	if sig == "" {
 		sig = r.Header.Get("X-Webhook-Signature")
@@ -672,7 +690,7 @@ func (s *Server) handleCardWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"received": true, "processed": false,
-		"note": "signature verified; card settlement is not implemented",
+		"note": "signature verified for generic card gateway",
 		"at":   time.Now().UTC(),
 	})
 }

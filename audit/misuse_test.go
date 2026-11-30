@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/audit"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
+	"github.com/mwangigitau/kenya-payments/audit"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
 )
 
 func TestVerifyChainAcrossTenants(t *testing.T) {

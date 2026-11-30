@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store"
 )
 
 type Dialect string
@@ -100,6 +100,11 @@ func NewFromStdDB(db *stdsql.DB, opts Options) (*Store, error) {
 
 // Open opens a dedicated financial vault database connection.
 func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
+	return OpenContext(context.Background(), dialect, dsn, opts)
+}
+
+// OpenContext opens a dedicated database and verifies the connection.
+func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options) (*Store, error) {
 	opts.Dialect = dialect
 	clean, err := normalizeOptions(opts)
 	if err != nil {
@@ -121,7 +126,7 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("unsupported dialect %q", dialect)
 	}
 	if !driverRegistered(drv) {
-		return nil, fmt.Errorf("SQL driver %q for dialect %q is not registered: import github.com/kenya-payments/kenya-payments/store/sql/drivers (postgres, mysql, sqlite) or your own database/sql driver before calling sql.Open", drv, dialect)
+		return nil, fmt.Errorf("SQL driver %q for dialect %q is not registered: import github.com/mwangigitau/kenya-payments/store/sql/drivers (postgres, mysql, sqlite) or your own database/sql driver before calling sql.Open", drv, dialect)
 	}
 	if clean.Dialect == DialectSQLite {
 		dsn, err = sqliteDSN(dsn)
@@ -136,7 +141,7 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 	if clean.Dialect == DialectSQLite {
 		db.SetMaxOpenConns(1)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
@@ -228,7 +233,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 	case DialectOracle:
 		payloadType = "CLOB"
 	}
-	for _, base := range []string{"payments", "invoices", "payouts", "journal_entries", "webhooks", "reconciliations"} {
+	for _, base := range []string{"payments", "invoices", "payouts", "journal_entries", "webhooks", "reconciliations", "provider_operations", "provider_operation_refs"} {
 		columns := fmt.Sprintf("id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, ref_key VARCHAR(255), payload %s NOT NULL", payloadType)
 		if err := s.createTable(ctx, base, columns); err != nil {
 			return fmt.Errorf("migrating %s: %w", base, err)

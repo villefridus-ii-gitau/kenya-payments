@@ -1,4 +1,4 @@
-module github.com/kenya-payments/kenya-payments
+module github.com/mwangigitau/kenya-payments
 
 go 1.27.4
 

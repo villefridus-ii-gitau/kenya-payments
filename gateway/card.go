@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,6 +20,11 @@ type CardConfig struct {
 	SecretKey     string
 	WebhookSecret string
 	Timeout       time.Duration
+	// Paystack enables Paystack checkout and signed charge settlement.
+	Paystack bool
+	// PaystackWebhookKeys maps signing key IDs to secrets. With keys configured,
+	// Paystack webhooks must carry a timestamped signature.
+	PaystackWebhookKeys map[string]string
 }
 
 type CardGateway struct {
@@ -30,22 +36,43 @@ func NewCardGateway(cfg CardConfig) *CardGateway {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
+	if cfg.Paystack && cfg.Endpoint == "" {
+		cfg.Endpoint = paystackInitializeURL
+	}
 	return &CardGateway{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
 }
 
-func (c *CardGateway) Name() string { return "card_gateway" }
+func (c *CardGateway) Name() string {
+	if c.cfg.Paystack {
+		return "paystack"
+	}
+	return "card_gateway"
+}
 
 func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest) (*CardCheckoutResponse, error) {
 	if req.AmountCents <= 0 || req.AmountCents > 25000000 {
 		return nil, fmt.Errorf("invalid card amount %d cents (allowed 1 to 25000000)", req.AmountCents)
 	}
-	payload, _ := json.Marshal(map[string]any{
+	data := map[string]any{
 		"email":        req.Email,
 		"amount":       req.AmountCents,
 		"currency":     req.Currency,
 		"reference":    req.Reference,
 		"callback_url": req.CallbackURL,
-	})
+	}
+	if c.cfg.Paystack {
+		data["amount"] = strconv.FormatInt(req.AmountCents, 10)
+		if req.PaymentID != "" {
+			req.Reference = PaystackReference(req.PaymentID)
+			data["reference"] = req.Reference
+		}
+		if req.CallbackURL == "" {
+			delete(data, "callback_url")
+		} else if err := validEndpoint(req.CallbackURL, "callback_url"); err != nil {
+			return nil, err
+		}
+	}
+	payload, _ := json.Marshal(data)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
@@ -65,6 +92,9 @@ func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, parseProviderError("card", "checkout", resp.StatusCode, raw)
+	}
+	if c.cfg.Paystack {
+		return parsePaystackCheckout(raw, req.Reference)
 	}
 	var out struct {
 		AuthorizationURL string `json:"authorization_url"`

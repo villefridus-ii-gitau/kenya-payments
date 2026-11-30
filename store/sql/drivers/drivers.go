@@ -3,7 +3,7 @@
 // Import it for its side effects when you call sql.Open with DialectPostgres,
 // DialectMySQL or DialectSQLite:
 //
-//	import _ "github.com/kenya-payments/kenya-payments/store/sql/drivers"
+//	import _ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
 //
 // SQL Server and Oracle are supported by the SQL store's dialect-aware query
 // generation, but their drivers are intentionally not bundled: import the

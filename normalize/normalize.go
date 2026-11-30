@@ -119,6 +119,7 @@ var providerFamily = map[string]string{
 	"airtelstk":      ProviderAirtel,
 	"card":           ProviderCard,
 	"cardgateway":    ProviderCard,
+	"paystack":       ProviderCard,
 	"pesalinkcard":   ProviderCard,
 	"bank":           ProviderBank,
 	"bankpesalink":   ProviderBank,

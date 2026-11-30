@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/money"
-	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/store"
 )
 
 // ---------------------------------------------------------------------------
@@ -130,6 +130,9 @@ func (e *Engine) HandleC2BCallback(ctx context.Context, tenantID string, raw []b
 	if err != nil {
 		return nil, false, err
 	}
+	if cb.CallbackType == "Validation" {
+		return nil, false, fmt.Errorf("C2B settlement requires a confirmation callback")
+	}
 	return updateWebhook(e, ctx, func(ctx context.Context) (*store.PaymentIntent, bool, error) {
 		return e.handleC2BCallback(ctx, tenantID, cb)
 	})
@@ -222,6 +225,13 @@ func (e *Engine) handleB2CResult(ctx context.Context, tenantID string, result *g
 	}
 	now := time.Now().UTC()
 	if result.Succeeded() {
+		amount, present, err := result.AmountCents("TransactionAmount", "TransactionCompletedAmount", "Amount")
+		if err != nil || present && amount != found.AmountCents {
+			return nil, false, money.ErrAmountMismatch
+		}
+		if result.TransactionID == "" && e.caps.Production {
+			return nil, false, fmt.Errorf("B2C confirmation requires a transaction ID")
+		}
 		found.Status, found.ExternalRef, found.CompletedAt = store.StatusSucceeded, result.TransactionID, &now
 	} else {
 		found.Status, found.Reason = store.StatusFailed, result.ResultDesc
@@ -239,95 +249,13 @@ func (e *Engine) handleB2CResult(ctx context.Context, tenantID string, result *g
 	return found, false, nil
 }
 
-// HandleReversalResult finalizes a reversal and posts its balancing journal.
-func (e *Engine) HandleReversalResult(ctx context.Context, tenantID string, raw []byte) (*store.PaymentIntent, bool, error) {
-	result, err := gateway.ParseReversalResult(raw)
-	if err != nil {
-		return nil, false, err
-	}
-	return updateWebhook(e, ctx, func(ctx context.Context) (*store.PaymentIntent, bool, error) {
-		return e.handleReversalResult(ctx, tenantID, result)
-	})
-}
-
-func (e *Engine) handleReversalResult(ctx context.Context, tenantID string, result *gateway.ResultCallback) (*store.PaymentIntent, bool, error) {
-	if tenantID == "" {
-		tenantID = "default"
-	}
-	eventKey := "mpesa_reversal::" + firstNonBlank(result.TransactionID, result.ConversationID)
-	if dup, err := e.store.HasWebhookEvent(ctx, "mpesa_reversal", eventKey); err != nil || dup {
-		return nil, dup, err
-	}
-	pi, err := e.findPaymentByRef(ctx, tenantID, result.TransactionID, "", store.RailMpesaSTK, store.RailMpesaC2B)
-	if err != nil || pi == nil {
-		return nil, false, store.ErrNotFound
-	}
-	if !result.Succeeded() || pi.Status == store.StatusReversed {
-		if err := e.saveWebhookEvent(ctx, tenantID, "mpesa_reversal", eventKey); err != nil {
-			return nil, false, err
-		}
-		return pi, false, nil
-	}
-	if err := e.reversePayment(ctx, pi, pi.AmountCents-pi.ReversedCents, "Daraja reversal result"); err != nil {
-		return nil, false, err
-	}
-	if err := e.saveWebhookEvent(ctx, tenantID, "mpesa_reversal", eventKey); err != nil {
-		return nil, false, err
-	}
-	return pi, false, nil
-}
-
-// ReversePayment initiates and books a full or partial M-Pesa reversal.
-func (e *Engine) ReversePayment(ctx context.Context, req gateway.ReversalRequest) (*store.PaymentIntent, error) {
-	if err := e.requireProvider(e.caps.Reversal); err != nil {
-		return nil, err
-	}
-	req.TenantID, req.TransactionID = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.TransactionID)
-	if req.TenantID == "" || req.TransactionID == "" {
-		return nil, fmt.Errorf("tenant_id and transaction_id are required")
-	}
-	revType, err := validateReversalType(req.ReversalType)
-	if err != nil {
-		return nil, err
-	}
-	req.ReversalType = revType
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	pi, err := e.findPaymentByRef(ctx, req.TenantID, req.TransactionID, "", store.RailMpesaSTK, store.RailMpesaC2B)
-	if err != nil || pi == nil {
-		return nil, store.ErrNotFound
-	}
-	if pi.Status == store.StatusReversed {
-		return pi, nil
-	}
-	if pi.Status != store.StatusSucceeded {
-		return nil, fmt.Errorf("only succeeded payments can be reversed (status=%s)", pi.Status)
-	}
-	reversalCents := req.AmountCents
-	if reversalCents == 0 {
-		reversalCents = pi.AmountCents - pi.ReversedCents
-	}
-	if err := validateReversalAmount(reversalCents, pi); err != nil {
-		return nil, err
-	}
-	req.AmountCents = reversalCents
-	if _, err := e.caps.Reversal.Reverse(ctx, req); err != nil {
-		return nil, err
-	}
-	if err := e.reversePayment(ctx, pi, reversalCents, firstNonBlank(req.Remarks, "Reversal")); err != nil {
-		return nil, err
-	}
-	if err := e.log(ctx, req.TenantID, "mpesa.payment.reversed", "payment", pi.ID, map[string]any{"transaction_id": req.TransactionID}); err != nil {
-		return nil, err
-	}
-	return pi, nil
-}
-
-// InitiateB2B posts an M-Pesa business-to-business transfer and its journal.
+// InitiateB2B reserves and submits an M-Pesa business-to-business transfer.
 func (e *Engine) InitiateB2B(ctx context.Context, req gateway.B2BRequest) (*gateway.B2BResponse, error) {
 	if err := e.requireProvider(e.caps.B2B); err != nil {
 		return nil, err
 	}
+	req.TenantID, req.RecipientShortCode = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.RecipientShortCode)
+	req.IdempotencyKey, req.OriginatorConversationID = strings.TrimSpace(req.IdempotencyKey), strings.TrimSpace(req.OriginatorConversationID)
 	if req.TenantID == "" || req.RecipientShortCode == "" {
 		return nil, fmt.Errorf("tenant_id and recipient_short_code are required")
 	}
@@ -337,27 +265,83 @@ func (e *Engine) InitiateB2B(ctx context.Context, req gateway.B2BRequest) (*gate
 	if err := validateWholeShillings(req.AmountCents); err != nil {
 		return nil, err
 	}
-	if req.OriginatorConversationID == "" {
-		id, err := randID("b2b")
-		if err != nil {
-			return nil, err
-		}
-		req.OriginatorConversationID = id
+	key := firstNonBlank(req.IdempotencyKey, req.OriginatorConversationID)
+	if err := e.requireIdempotencyKey(key); err != nil {
+		return nil, err
 	}
-	res, err := e.caps.B2B.SendB2B(ctx, req)
+	ops, err := e.providerOperations()
 	if err != nil {
 		return nil, err
 	}
-	if err := e.postJournalIdempotent(ctx, req.TenantID, "b2b", req.OriginatorConversationID, "B2B transfer", []store.LedgerLine{
-		{Account: "mpesa_working_capital", Currency: "KES", DebitCents: req.AmountCents},
-		{Account: "b2b_recipient:" + req.RecipientShortCode, Currency: "KES", CreditCents: req.AmountCents},
-	}); err != nil {
+	op, err := newProviderOperation(req.TenantID, darajaB2B, key, req.OriginatorConversationID, req)
+	if err != nil {
 		return nil, err
 	}
-	if err := e.log(ctx, req.TenantID, "mpesa.b2b.sent", "transfer", req.OriginatorConversationID, map[string]any{"amount_cents": req.AmountCents}); err != nil {
+	op.TargetID, op.AmountCents = req.RecipientShortCode, req.AmountCents
+	unlock := e.dispatchLock()
+	defer unlock()
+	op, created, err := e.reserveProviderOperation(ctx, ops, op, func(ctx context.Context) error {
+		if req.OriginatorConversationID == "" {
+			return nil
+		}
+		legacy, err := e.findJournal(ctx, req.TenantID, "b2b", req.OriginatorConversationID)
+		if legacy != nil {
+			return ErrIdempotencyConflict
+		}
+		return err
+	}, nil)
+	if err != nil {
 		return nil, err
 	}
-	return res, nil
+	if !created {
+		if op.Status == store.StatusCreated {
+			return nil, &OperationPendingError{OperationID: op.ID}
+		}
+		return b2bResponse(op), nil
+	}
+	req.OriginatorConversationID = op.OriginatorConversationID
+	res, err := e.caps.B2B.SendB2B(ctx, req)
+	if err != nil {
+		return nil, &OperationPendingError{OperationID: op.ID, Cause: err}
+	}
+	if res == nil {
+		return nil, &OperationPendingError{OperationID: op.ID, Cause: errors.New("provider returned no B2B response")}
+	}
+	op, err = e.acceptProviderOperation(ctx, ops, op, res.OriginatorConversationID, res.ConversationID,
+		res.ResponseCode, res.ResponseDescription, res.Status == string(store.StatusSucceeded))
+	if err != nil {
+		return nil, err
+	}
+	return b2bResponse(op), nil
+}
+
+func b2bResponse(op *store.ProviderOperation) *gateway.B2BResponse {
+	return &gateway.B2BResponse{
+		OperationID: op.ID, Status: string(op.Status), ConversationID: op.ConversationID,
+		OriginatorConversationID: firstNonBlank(op.ProviderOriginatorID, op.OriginatorConversationID),
+		ResponseCode:             op.ResponseCode, ResponseDescription: op.ResponseDescription,
+	}
+}
+
+// HandleB2BResult applies a verified Daraja result to its reserved transfer.
+func (e *Engine) HandleB2BResult(ctx context.Context, tenantID string, raw []byte) (*store.ProviderOperation, bool, error) {
+	result, err := gateway.ParseB2BResult(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	ops, err := e.providerOperations()
+	if err != nil {
+		return nil, false, err
+	}
+	tenantID = firstNonBlank(strings.TrimSpace(tenantID), "default")
+	return updateWebhook(e, ctx, func(ctx context.Context) (*store.ProviderOperation, bool, error) {
+		op, err := resolveProviderOperation(ctx, ops, tenantID, darajaB2B, result)
+		if err != nil {
+			return nil, false, err
+		}
+		replay, err := e.finalizeProviderOperation(ctx, ops, op, result)
+		return op, replay, err
+	})
 }
 
 // TransactionStatus queries an M-Pesa transaction.
@@ -434,7 +418,8 @@ func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPay
 		RecipientID: req.RecipientID, RecipientPhone: phone,
 		SourceAccount: firstNonBlank(req.SourceAccount, "airtel_float"), Currency: "KES",
 		AmountCents: req.AmountCents, Rail: store.RailAirtelMoney, Provider: "airtel_money_ke",
-		Status: store.StatusCreated, Reason: req.Remarks, CreatedAt: time.Now().UTC(),
+		OriginatorConversationID: req.PayoutID,
+		Status:                   store.StatusCreated, Reason: req.Remarks, CreatedAt: time.Now().UTC(),
 	}
 	unlock := e.dispatchLock()
 	defer unlock()
@@ -450,54 +435,6 @@ func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPay
 	}
 	po.ExternalRef = res.TransactionID
 	return e.completePayoutDispatch(ctx, po, res.Status, "airtel.payout.sent")
-}
-
-// RefundAirtel reverses an Airtel Money collection and books the reversal.
-func (e *Engine) RefundAirtel(ctx context.Context, req gateway.AirtelRefundRequest) (*store.PaymentIntent, error) {
-	if err := e.requireProvider(e.caps.Refund); err != nil {
-		return nil, err
-	}
-	if req.TenantID == "" || req.OriginalTransactionID == "" {
-		return nil, fmt.Errorf("tenant_id and original_transaction_id are required")
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	pi, err := e.findPaymentByRef(ctx, req.TenantID, req.OriginalTransactionID, "", store.RailAirtelMoney)
-	if err != nil || pi == nil {
-		return nil, store.ErrNotFound
-	}
-	if pi.Status == store.StatusRefunded || pi.Status == store.StatusReversed {
-		return pi, nil
-	}
-	if pi.Status != store.StatusSucceeded {
-		return nil, fmt.Errorf("only succeeded payments can be refunded (status=%s)", pi.Status)
-	}
-	refundCents := req.AmountCents
-	if refundCents == 0 {
-		refundCents = pi.AmountCents - pi.ReversedCents
-	}
-	if err := validateReversalAmount(refundCents, pi); err != nil {
-		return nil, err
-	}
-	req.AmountCents = refundCents
-	if _, err := e.caps.Refund.Refund(ctx, req); err != nil {
-		return nil, err
-	}
-	if err := e.reversePayment(ctx, pi, refundCents, firstNonBlank(req.Remarks, "Airtel refund")); err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
-	pi.UpdatedAt = now
-	if pi.ReversedCents >= pi.AmountCents {
-		pi.Status, pi.RefundedAt = store.StatusRefunded, &now
-	}
-	if err := e.store.SavePayment(ctx, pi); err != nil {
-		return nil, err
-	}
-	if err := e.log(ctx, req.TenantID, "airtel.payment.refunded", "payment", pi.ID, map[string]any{"transaction_id": req.OriginalTransactionID}); err != nil {
-		return nil, err
-	}
-	return pi, nil
 }
 
 // HandleAirtelCallback settles a payment from an Airtel Money callback.
@@ -645,43 +582,6 @@ func (e *Engine) settlePayment(ctx context.Context, pi *store.PaymentIntent, rec
 	return nil
 }
 
-func (e *Engine) reversePayment(ctx context.Context, pi *store.PaymentIntent, amount int64, reason string) error {
-	if amount <= 0 || amount > pi.AmountCents-pi.ReversedCents {
-		return fmt.Errorf("%w: reversal amount %d cents exceeds remaining %d cents", money.ErrInvalidAmount, amount, pi.AmountCents-pi.ReversedCents)
-	}
-	if err := validateWholeShillings(amount); err != nil {
-		return err
-	}
-	clearing := "mpesa_clearing"
-	if pi.Rail == store.RailCard {
-		clearing = "card_clearing"
-	} else if pi.Rail == store.RailAirtelMoney {
-		clearing = "airtel_clearing"
-	}
-	benAcct := firstNonBlank(pi.BeneficiaryAccount, "merchant_revenue")
-	// Pro-rate the original fee/beneficiary split to the reversed amount so a
-	// partial reversal leaves a balanced ledger and correct remaining balances.
-	fee := pi.PlatformFeeCents * amount / pi.AmountCents
-	beneficiary := amount - fee
-	lines := []store.LedgerLine{{Account: clearing, Currency: pi.Currency, CreditCents: amount, Description: "Reversal " + reason}}
-	if fee > 0 {
-		lines = append(lines, store.LedgerLine{Account: "platform_fee_revenue", Currency: pi.Currency, DebitCents: fee})
-	}
-	if beneficiary > 0 {
-		lines = append(lines, store.LedgerLine{Account: benAcct, Currency: pi.Currency, DebitCents: beneficiary})
-	}
-	if err := e.postJournalIdempotent(ctx, pi.TenantID, "reversal", pi.ID, "Reversal "+reason, lines); err != nil {
-		return err
-	}
-	now := time.Now().UTC()
-	pi.ReversedCents += amount
-	pi.UpdatedAt = now
-	if pi.ReversedCents >= pi.AmountCents {
-		pi.Status, pi.RefundedAt = store.StatusReversed, &now
-	}
-	return e.store.SavePayment(ctx, pi)
-}
-
 func (e *Engine) findPaymentByRef(ctx context.Context, tenantID, externalRef, altRef string, rails ...store.PaymentRail) (*store.PaymentIntent, error) {
 	list, err := e.store.ListPayments(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
@@ -720,6 +620,9 @@ func validateCommandID(raw string) (string, error) {
 func validateReversalAmount(amount int64, pi *store.PaymentIntent) error {
 	if pi == nil {
 		return store.ErrNotFound
+	}
+	if pi.AmountCents <= 0 || pi.ReversedCents < 0 || pi.ReversedCents > pi.AmountCents {
+		return fmt.Errorf("%w: inconsistent stored reversal amount", money.ErrInvalidAmount)
 	}
 	if amount <= 0 || amount > pi.AmountCents-pi.ReversedCents {
 		return fmt.Errorf("%w: reversal/refund %d cents exceeds remaining %d cents", money.ErrInvalidAmount, amount, pi.AmountCents-pi.ReversedCents)

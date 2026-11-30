@@ -6,11 +6,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/engine"
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/money"
-	"github.com/kenya-payments/kenya-payments/routes"
-	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/engine"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/routes"
+	"github.com/mwangigitau/kenya-payments/store"
 )
 
 func (s *Server) registerRailRoutes() {
@@ -19,6 +19,7 @@ func (s *Server) registerRailRoutes() {
 	s.mux.HandleFunc(routes.PathMpesaC2BSimulate, s.handleMpesaC2BSimulate)
 	s.mux.HandleFunc(routes.PathMpesaB2B, s.handleMpesaB2B)
 	s.mux.HandleFunc(routes.PathMpesaReversal, s.handleMpesaReversal)
+	s.mux.HandleFunc(routes.PathProviderOperations, getOnly(s.handleProviderOperation))
 	s.mux.HandleFunc(routes.PathMpesaStatus, s.handleMpesaStatus)
 	s.mux.HandleFunc(routes.PathMpesaBalance, s.handleMpesaBalance)
 	s.mux.HandleFunc(routes.PathAirtelSTK, s.handleAirtelSTK)
@@ -28,6 +29,7 @@ func (s *Server) registerRailRoutes() {
 	s.mux.HandleFunc(routes.PathAirtelBalance, s.handleAirtelBalance)
 	s.mux.HandleFunc(routes.PathWebhookMpesaC2B, s.handleMpesaC2BWebhook)
 	s.mux.HandleFunc(routes.PathWebhookMpesaB2C, s.handleMpesaB2CWebhook)
+	s.mux.HandleFunc(routes.PathWebhookMpesaB2B, s.handleMpesaB2BWebhook)
 	s.mux.HandleFunc(routes.PathWebhookMpesaRev, s.handleMpesaReversalWebhook)
 	s.mux.HandleFunc(routes.PathWebhookAirtel, s.handleAirtelWebhook)
 }
@@ -61,7 +63,7 @@ func railStatus(err error) int {
 	if status := providerStatus(err); status != 0 {
 		return status
 	}
-	if errors.Is(err, money.ErrInvalidAmount) || errors.Is(err, money.ErrInvalidKenyanPhone) {
+	if errors.Is(err, money.ErrInvalidAmount) || errors.Is(err, money.ErrInvalidKenyanPhone) || errors.Is(err, money.ErrAmountMismatch) {
 		return http.StatusUnprocessableEntity
 	}
 	if errors.Is(err, store.ErrNotFound) {
@@ -147,7 +149,11 @@ func (s *Server) handleMpesaB2B(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Hub.Engine.InitiateB2B(r.Context(), req)
 	if err != nil {
-		writeError(w, railStatus(err), err.Error())
+		writeOperationError(w, err)
+		return
+	}
+	if res.Status == string(store.StatusPending) {
+		writeJSON(w, http.StatusAccepted, res)
 		return
 	}
 	writeJSON(w, http.StatusCreated, res)
@@ -167,10 +173,47 @@ func (s *Server) handleMpesaReversal(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Hub.Engine.ReversePayment(r.Context(), req)
 	if err != nil {
-		writeError(w, railStatus(err), err.Error())
+		writeOperationError(w, err)
+		return
+	}
+	if res.PendingReversalID != "" {
+		writeJSON(w, http.StatusAccepted, res)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleProviderOperation(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := s.requireTenant(w, r)
+	if !ok {
+		return
+	}
+	id := r.URL.Query().Get("operation_id")
+	if strings.TrimSpace(id) == "" {
+		writeError(w, http.StatusBadRequest, "operation_id is required")
+		return
+	}
+	op, err := s.Hub.Engine.GetProviderOperation(r.Context(), tenantID, id)
+	if err != nil {
+		if errors.Is(err, engine.ErrProviderUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, engine.ErrProviderUnavailable.Error())
+			return
+		}
+		writeLookupError(w, err)
+		return
+	}
+	value := *op
+	value.RequestHash = ""
+	writeJSON(w, http.StatusOK, value)
+}
+
+func writeOperationError(w http.ResponseWriter, err error) {
+	var pending *engine.OperationPendingError
+	if errors.As(err, &pending) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": engine.ErrOperationPending.Error(), "operation_id": pending.OperationID})
+		return
+	}
+	writeError(w, railStatus(err), err.Error())
 }
 
 func (s *Server) handleMpesaStatus(w http.ResponseWriter, r *http.Request) {
@@ -268,7 +311,11 @@ func (s *Server) handleAirtelRefund(w http.ResponseWriter, r *http.Request) {
 	}
 	pi, err := s.Hub.Engine.RefundAirtel(r.Context(), req)
 	if err != nil {
-		writeError(w, railStatus(err), err.Error())
+		writeOperationError(w, err)
+		return
+	}
+	if pi.PendingReversalID != "" {
+		writeJSON(w, http.StatusAccepted, pi)
 		return
 	}
 	writeJSON(w, http.StatusOK, pi)
@@ -329,8 +376,32 @@ func (s *Server) handleMpesaC2BWebhook(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMpesaB2CWebhook(w http.ResponseWriter, r *http.Request) {
 	s.handleRailCallback(w, r, func(tenantID string, raw []byte) (any, bool, error) {
-		return s.Hub.Engine.HandleB2CResult(r.Context(), tenantID, raw)
+		payout, replayed, err := s.Hub.Engine.HandleB2CResult(r.Context(), tenantID, raw)
+		if errors.Is(err, store.ErrNotFound) {
+			operation, replayed, err := s.handleB2BResult(r, tenantID, raw)
+			if errors.Is(err, store.ErrNotFound) {
+				return s.Hub.Engine.HandleReversalResult(r.Context(), tenantID, raw)
+			}
+			return operation, replayed, err
+		}
+		return payout, replayed, err
 	})
+}
+
+func (s *Server) handleMpesaB2BWebhook(w http.ResponseWriter, r *http.Request) {
+	s.handleRailCallback(w, r, func(tenantID string, raw []byte) (any, bool, error) {
+		return s.handleB2BResult(r, tenantID, raw)
+	})
+}
+
+func (s *Server) handleB2BResult(r *http.Request, tenantID string, raw []byte) (*store.ProviderOperation, bool, error) {
+	op, replayed, err := s.Hub.Engine.HandleB2BResult(r.Context(), tenantID, raw)
+	if op != nil {
+		value := *op
+		value.RequestHash = ""
+		op = &value
+	}
+	return op, replayed, err
 }
 
 func (s *Server) handleMpesaReversalWebhook(w http.ResponseWriter, r *http.Request) {

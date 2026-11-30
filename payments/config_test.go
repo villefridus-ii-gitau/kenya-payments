@@ -1,11 +1,17 @@
 package payments_test
 
 import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/payments"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/payments"
+	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
+	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
 )
 
 func TestNewRejectsMisconfiguredGateways(t *testing.T) {
@@ -30,4 +36,52 @@ func TestNewRejectsMisconfiguredGateways(t *testing.T) {
 		t.Fatalf("webhook-only card config rejected: %v", err)
 	}
 	_ = hub.Close()
+}
+
+func TestProductionOpensConfiguredDatabase(t *testing.T) {
+	ctx := t.Context()
+	t.Run("dedicated", func(t *testing.T) {
+		hub, err := payments.NewContext(ctx, payments.Config{
+			Production: true, Dialect: sqlstore.DialectSQLite,
+			DSN: filepath.Join(t.TempDir(), "payments.db"), AutoMigrate: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = hub.Close() })
+		if !strings.HasPrefix(hub.Store.DriverInfo(), "sql:sqlite") {
+			t.Fatalf("production store = %s", hub.Store.DriverInfo())
+		}
+	})
+	t.Run("shared", func(t *testing.T) {
+		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "shared.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		hub, err := payments.NewContext(ctx, payments.Config{
+			Production: true, Dialect: sqlstore.DialectSQLite, SharedSQLDB: db, AutoMigrate: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := hub.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PingContext(ctx); err != nil {
+			t.Fatalf("hub closed the host database: %v", err)
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		if _, err := payments.New(payments.Config{Production: true}); err == nil {
+			t.Fatal("production accepted an in-memory fallback")
+		}
+	})
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := payments.NewContext(ctx, payments.Config{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("startup error = %v", err)
+		}
+	})
 }

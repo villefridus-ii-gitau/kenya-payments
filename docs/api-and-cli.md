@@ -21,10 +21,11 @@ reference for the CLI and the HTTP API you get when you call `kp.Mount(...)`.
    - Airtel: `X-Airtel-Signature`, using `Config.AirtelWebhookSecret`.
    - Card: `X-Paystack-Signature` / `X-Webhook-Signature`, using the card webhook
      secret.
-4. Errors use the `{"error":"..."}` JSON shape. A conflicting idempotency key
-   or unresolved dispatch returns `409`. Provider failures can return `502`
-   or `504`. Production STK, card checkout, and payout requests require an
-   `idempotency_key`.
+4. Errors include an `error` string. A conflicting idempotency key or unresolved
+   dispatch returns `409`. An unresolved B2B transfer, reversal, or Airtel refund
+   also returns `operation_id`. Production money-moving requests require an
+   `idempotency_key` for payments, payouts, Daraja B2B and reversals, and Airtel
+   refunds. B2B also accepts a stable `originator_conversation_id` as its key.
 
 ### Example
 
@@ -66,12 +67,14 @@ hub. `verify --base-url` runs read-only HTTP checks. The HTTP endpoint
 | `POST /v1/mpesa/stk/query` | `{tenant_id, checkout_request_id}` — query and settle STK Push |
 | `POST /v1/mpesa/c2b/register` | `C2BRegisterRequest` — register confirmation/validation URLs |
 | `POST /v1/mpesa/c2b/simulate` | `C2BSimulateRequest` — sandbox C2B injection |
-| `POST /v1/mpesa/b2b` | `B2BRequest` — B2B transfer + ledger journal |
-| `POST /v1/mpesa/reversal` | `ReversalRequest` — full/partial reversal + reversal journal |
+| `POST /v1/mpesa/b2b` | `B2BRequest` returns `202` and `operation_id` on provider acceptance |
+| `POST /v1/mpesa/reversal` | `ReversalRequest` returns `202` and `pending_reversal_id` on provider acceptance |
+| `GET /v1/provider-operations` | Read an operation using `tenant_id` and `operation_id` |
 | `POST /v1/mpesa/transaction-status` | `TransactionStatusRequest` |
 | `POST /v1/mpesa/account-balance` | `AccountBalanceRequest` |
 | `POST /v1/webhooks/mpesa/c2b` | Daraja C2B confirmation callback |
 | `POST /v1/webhooks/mpesa/b2c` | Daraja B2C result callback |
+| `POST /v1/webhooks/mpesa/b2b` | Daraja B2B result callback |
 | `POST /v1/webhooks/mpesa/reversal` | Daraja reversal result callback |
 
 ## Airtel Money endpoints
@@ -80,7 +83,7 @@ hub. `verify --base-url` runs read-only HTTP checks. The HTTP endpoint
 |---|---|
 | `POST /v1/airtel/stk-push` | `STKPushRequest` — Airtel collection prompt |
 | `POST /v1/airtel/payout` | `AirtelPayoutRequest` — B2C disbursement + journal |
-| `POST /v1/airtel/refund` | `AirtelRefundRequest` — reverse collection + journal |
+| `POST /v1/airtel/refund` | `AirtelRefundRequest` returns `202` while awaiting confirmation |
 | `POST /v1/airtel/transaction-status` | `{tenant_id, msisdn, transaction_id}` |
 | `POST /v1/airtel/balance` | `{tenant_id, msisdn}` |
 | `POST /v1/webhooks/airtel` | Signed Airtel callback (`X-Airtel-Signature`) |
@@ -90,6 +93,6 @@ All endpoints accept a maximum 1 MiB request body (override with
 authentication secrets described in `docs/mpesa-daraja-and-rails.md`. M-Pesa
 webhooks return 503 until `Config.MpesaWebhookSecret` is configured; the CLI
 and `kp.NewMemoryClient()` opt into unauthenticated webhooks for local use.
-Set `WebhookTenantID` on each production mount that receives C2B, B2C,
-reversal, or Airtel callbacks. A conflicting callback query parameter returns
+Set `WebhookTenantID` on each production mount that receives C2B, B2C, B2B,
+reversal, Airtel, or Paystack callbacks. A conflicting callback query parameter returns
 `403`.

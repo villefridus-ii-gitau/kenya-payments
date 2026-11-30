@@ -3,7 +3,7 @@ package kenyapayments_test
 import (
 	"testing"
 
-	kp "github.com/kenya-payments/kenya-payments"
+	kp "github.com/mwangigitau/kenya-payments"
 )
 
 func FuzzPublicHelpers(f *testing.F) {

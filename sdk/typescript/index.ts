@@ -22,6 +22,7 @@ export const PREDEFINED_ROUTES = {
   'mpesa.c2b_simulate': '/v1/mpesa/c2b/simulate',
   'mpesa.b2b': '/v1/mpesa/b2b',
   'mpesa.reversal': '/v1/mpesa/reversal',
+  'operations.get': '/v1/provider-operations',
   'mpesa.status': '/v1/mpesa/transaction-status',
   'mpesa.balance': '/v1/mpesa/account-balance',
   'airtel.stk': '/v1/airtel/stk-push',
@@ -32,6 +33,7 @@ export const PREDEFINED_ROUTES = {
   'webhooks.mpesa_stk': '/v1/webhooks/mpesa/stk',
   'webhooks.mpesa_c2b': '/v1/webhooks/mpesa/c2b',
   'webhooks.mpesa_b2c': '/v1/webhooks/mpesa/b2c',
+  'webhooks.mpesa_b2b': '/v1/webhooks/mpesa/b2b',
   'webhooks.mpesa_reversal': '/v1/webhooks/mpesa/reversal',
   'webhooks.airtel': '/v1/webhooks/airtel',
   'webhooks.card': '/v1/webhooks/card',
@@ -67,7 +69,7 @@ export function calculateKenyaVat(subtotalCents: number, exempt = false): [numbe
 const PROVIDER_FAMILIES: Record<string, string> = {
   mpesa: 'mpesa', mpesadaraja: 'mpesa', mpesastk: 'mpesa', mpesac2b: 'mpesa',
   mpesab2c: 'mpesa', safaricom: 'mpesa', airtel: 'airtel', airtelmoney: 'airtel',
-  airtelmoneyke: 'airtel', card: 'card', cardgateway: 'card', bank: 'bank',
+  airtelmoneyke: 'airtel', card: 'card', cardgateway: 'card', paystack: 'card', bank: 'bank',
   bankpesalink: 'bank', pesalink: 'bank',
 };
 
@@ -122,6 +124,18 @@ export function normalizeRouteCategory(category: string): string {
 }
 
 type Params = Record<string, string | number | undefined>;
+
+export class KenyaPaymentsHTTPError extends Error {
+  readonly status: number;
+  readonly payload: Record<string, unknown>;
+
+  constructor(status: number, payload: Record<string, unknown>, message: string) {
+    super(`HTTP ${status}: ${message}`);
+    this.name = 'KenyaPaymentsHTTPError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
 
 export class KenyaPaymentsClient {
   private readonly baseUrl: string;
@@ -238,6 +252,12 @@ export class KenyaPaymentsClient {
     return this.request('POST', PREDEFINED_ROUTES['mpesa.b2b'], payload);
   }
 
+  async providerOperation(tenantId: string, operationId: string): Promise<Record<string, unknown>> {
+    return this.request('GET', this.path(PREDEFINED_ROUTES['operations.get'], {
+      tenant_id: tenantId, operation_id: operationId,
+    }));
+  }
+
   async mpesaReversal(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.request('POST', PREDEFINED_ROUTES['mpesa.reversal'], payload);
   }
@@ -315,7 +335,10 @@ export class KenyaPaymentsClient {
           throw new Error(`HTTP ${res.status}: invalid JSON response`);
         }
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${parsed.error || text}`);
+      if (!res.ok) {
+        const detail = typeof parsed?.error === 'string' ? parsed.error : text;
+        throw new KenyaPaymentsHTTPError(res.status, parsed, detail);
+      }
       return parsed as T;
     } finally {
       clearTimeout(timer);

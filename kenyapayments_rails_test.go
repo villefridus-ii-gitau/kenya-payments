@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	kp "github.com/kenya-payments/kenya-payments"
+	kp "github.com/mwangigitau/kenya-payments"
 )
 
 func TestSingleImportFullRailSurface(t *testing.T) {

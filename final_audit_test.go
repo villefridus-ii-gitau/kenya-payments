@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	kp "github.com/kenya-payments/kenya-payments"
+	kp "github.com/mwangigitau/kenya-payments"
 )
 
 // TestPublicMisuseMatrix is a compact adversarial sweep of the package-level

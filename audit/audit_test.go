@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/store/nosql"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
 )
 
 func TestFinancialAuditChain(t *testing.T) {

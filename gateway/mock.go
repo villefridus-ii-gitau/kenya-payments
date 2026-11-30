@@ -78,7 +78,7 @@ func (m *MockGateway) SendB2B(_ context.Context, req B2BRequest) (*B2BResponse, 
 	n := m.next()
 	return &B2BResponse{
 		ConversationID: fmt.Sprintf("AG_B2B_%06d", n), OriginatorConversationID: req.OriginatorConversationID,
-		ResponseCode: "0", ResponseDescription: "Accepted",
+		ResponseCode: "0", ResponseDescription: "Accepted", Status: "succeeded",
 	}, nil
 }
 
@@ -86,7 +86,7 @@ func (m *MockGateway) Reverse(_ context.Context, req ReversalRequest) (*Reversal
 	n := m.next()
 	return &ReversalResponse{
 		ConversationID: fmt.Sprintf("AG_REV_%06d", n), OriginatorConversationID: fmt.Sprintf("OR_REV_%06d", n),
-		ResponseCode: "0", ResponseDescription: "Reversal accepted",
+		ResponseCode: "0", ResponseDescription: "Reversal accepted", Confirmed: true,
 	}, nil
 }
 

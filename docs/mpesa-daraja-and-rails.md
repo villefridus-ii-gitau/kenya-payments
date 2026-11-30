@@ -54,7 +54,7 @@ idempotency/traceability. Provide `Token` for a static token or `ClientID` +
 ## Webhook security
 
 - `gateway.VerifyCardWebhookSignature`: HMAC-SHA512/SHA256 in constant time; fails closed on empty secret or prefix/algorithm mismatch.
-- M-Pesa STK, C2B, B2C and reversal webhooks accept `X-KP-Webhook-Token` (constant-time shared secret) or `X-KP-Webhook-Signature` (HMAC) when `Config.MpesaWebhookSecret` is set.
+- M-Pesa STK, C2B, B2C, B2B, and reversal webhooks accept `X-KP-Webhook-Token` or `X-KP-Webhook-Signature` when `Config.MpesaWebhookSecret` is set.
 - Airtel callbacks require `X-Airtel-Signature` (HMAC) when `AirtelConfig.WebhookSecret` / `Config.AirtelWebhookSecret` is set; otherwise the endpoint rejects the request.
 - The `X-KP-Webhook-*` headers are this application's authentication contract. If the provider account cannot deliver them directly, have a trusted callback ingress authenticate the provider delivery before injecting the header. Bind the ingress to the configured tenant.
 - Provider responses and webhook bodies have a 1 MiB default limit. Remote provider connections use TLS 1.2 or newer and reject redirects. HTTP clients receive generic upstream error messages.
@@ -63,5 +63,30 @@ idempotency/traceability. Provide `Token` for a static token or `ClientID` +
 
 - M-Pesa STK and C2B confirmations and Airtel collection callbacks can post local settlement journals. Keep C2B validation on a separate host route and send confirmations to the library's C2B webhook.
 - M-Pesa B2C records an accepted payout as `pending` and posts the journal on a successful result. Route provider timeouts to the host to investigate uncertain outcomes before resubmitting.
-- The engine currently posts B2B and reversal journals at provider acceptance. Live use needs confirmed-result accounting and correlation in the host integration. Airtel disbursements that return `pending` also require provider-status reconciliation.
-- The card callback authenticates deliveries and reports `processed: false`. The host supplies card settlement. The generic payment refund endpoint reverses local ledger entries. Use the applicable provider workflow to return funds.
+- Daraja B2B transfers and reversals reserve an operation and record acceptance as `pending`. Configure `B2BResultURL` and `ReversalResultURL` for the corresponding webhook routes. Final results correlate by conversation reference and post at most one journal per operation. Partial reversals reserve the remaining balance and prorate fees across confirmations.
+- Airtel disbursements and refunds may remain `pending` after acceptance. The host obtains a final result through its Airtel integration and calls `ConfirmAirtelPayout` or `ConfirmAirtelRefund` with the verified reference and amount. Those Go methods are intended for authenticated provider results inside the host.
+- Generic card webhooks acknowledge a verified delivery with `processed: false`. Enable Paystack mode for managed card settlement. The generic refund endpoint changes the local ledger. Use the provider's refund workflow to return funds.
+
+An accepted B2B response includes `operation_id`. A pending reversal or Airtel
+refund exposes `pending_reversal_id` on the payment. Read the operation with
+`Client.GetProviderOperation` or `GET /v1/provider-operations`. A dispatch
+timeout can leave a record in `created`. A successful HTTP response from the
+provider advances it to `pending`. Preserve the idempotency key while checking
+the provider's result.
+
+## Paystack checkout and settlement
+
+Set `CardConfig.Paystack` and `SecretKey` to enable the built-in Paystack
+checkout adapter. Its default endpoint is Paystack's transaction initialize
+URL. A checkout uses a unique provider-safe reference derived from the payment
+ID. Configure the card webhook URL in Paystack to point at `/v1/webhooks/card`
+under the application mount and bind that mount's `WebhookTenantID`.
+[Paystack Transaction API](https://paystack.com/docs/api/transaction/)
+
+Populate `PaystackWebhookKeys` with the `whk_` key IDs and `whsec_` signing
+secrets from the Paystack dashboard. The verifier accepts matching signatures
+within five minutes of the signing timestamp and supports multiple keys during
+rotation. With the map empty it verifies the legacy `X-Paystack-Signature` with
+`WebhookSecret` or `SecretKey`. A verified `charge.success` must match the stored
+reference, amount, currency, and tenant before it can settle the payment.
+[Paystack webhook documentation](https://paystack.com/docs/payments/webhooks/)

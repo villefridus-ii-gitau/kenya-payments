@@ -6,8 +6,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/kenya-payments/kenya-payments/store"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
+	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
 )
 
 func FuzzStoreRequests(f *testing.F) {

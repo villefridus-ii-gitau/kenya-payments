@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
+	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
 )
 
 func TestOpenReportsMissingDriverClearly(t *testing.T) {

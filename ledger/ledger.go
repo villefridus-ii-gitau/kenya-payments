@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store"
 )
 
 var ErrUnbalancedJournal = errors.New("double-entry violation: total debits must equal total credits and be > 0")
@@ -43,7 +43,7 @@ type Service struct {
 
 func NewService(st store.Store) *Service { return &Service{store: st} }
 
-// PostJournal validates SUM(debits) == SUM(credits) and saves an immutable JournalEntry.
+// PostJournal validates debits and credits by currency and saves an immutable journal.
 func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, memo string, lines []store.LedgerLine) (*store.JournalEntry, error) {
 	if s == nil || s.store == nil {
 		return nil, fmt.Errorf("ledger service is not configured")
@@ -52,8 +52,9 @@ func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, mem
 		return nil, fmt.Errorf("%w: tenant_id and at least 2 lines required", ErrUnbalancedJournal)
 	}
 	var sumD, sumC int64
+	netByCurrency := make(map[string]int64)
 	for _, l := range lines {
-		if l.Account == "" || l.DebitCents < 0 || l.CreditCents < 0 || (l.DebitCents == 0 && l.CreditCents == 0) {
+		if strings.TrimSpace(l.Account) == "" || l.DebitCents < 0 || l.CreditCents < 0 || (l.DebitCents == 0) == (l.CreditCents == 0) {
 			return nil, fmt.Errorf("%w: invalid line %+v", ErrUnbalancedJournal, l)
 		}
 		if l.DebitCents > math.MaxInt64-sumD || l.CreditCents > math.MaxInt64-sumC {
@@ -61,9 +62,15 @@ func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, mem
 		}
 		sumD += l.DebitCents
 		sumC += l.CreditCents
+		netByCurrency[ledgerCurrency(l.Currency)] += l.DebitCents - l.CreditCents
 	}
 	if sumD == 0 || sumD != sumC {
 		return nil, fmt.Errorf("%w: debits=%d credits=%d", ErrUnbalancedJournal, sumD, sumC)
+	}
+	for currency, net := range netByCurrency {
+		if net != 0 {
+			return nil, fmt.Errorf("%w: %s balance differs by %d cents", ErrUnbalancedJournal, currency, net)
+		}
 	}
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
@@ -109,9 +116,7 @@ func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string
 	if s == nil || s.store == nil {
 		return nil, fmt.Errorf("ledger service is not configured")
 	}
-	if currency == "" {
-		currency = "KES"
-	}
+	currency = ledgerCurrency(currency)
 	entries, err := s.store.ListJournals(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
@@ -120,11 +125,7 @@ func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string
 	var totD, totC int64
 	for _, j := range entries {
 		for _, l := range j.Lines {
-			cur := l.Currency
-			if cur == "" {
-				cur = "KES"
-			}
-			if !strings.EqualFold(cur, currency) {
+			if ledgerCurrency(l.Currency) != currency {
 				continue
 			}
 			ab, ok := agg[l.Account]
@@ -156,4 +157,12 @@ func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string
 		Balanced: totD == totC, HasPostings: len(accounts) > 0,
 		TotalDebits: totD, TotalCredits: totC, Accounts: accounts,
 	}, nil
+}
+
+func ledgerCurrency(currency string) string {
+	currency = strings.TrimSpace(currency)
+	if currency == "" {
+		return "KES"
+	}
+	return strings.ToUpper(currency)
 }

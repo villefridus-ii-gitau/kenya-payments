@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/audit"
-	"github.com/kenya-payments/kenya-payments/engine"
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/ledger"
-	"github.com/kenya-payments/kenya-payments/reconcile"
-	"github.com/kenya-payments/kenya-payments/store"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
-	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
+	"github.com/mwangigitau/kenya-payments/audit"
+	"github.com/mwangigitau/kenya-payments/engine"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/ledger"
+	"github.com/mwangigitau/kenya-payments/reconcile"
+	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
+	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
 )
 
 type Config struct {
@@ -84,6 +84,8 @@ type PaymentHub struct {
 	// CardSecret verifies card gateway webhook HMACs. Empty disables the
 	// endpoint (fail closed) rather than accepting unsigned deliveries.
 	CardSecret string
+	// PaystackWebhook is configured when CardConfig enables Paystack settlement.
+	PaystackWebhook *gateway.PaystackWebhookVerifier
 	// APIAuthToken guards financial HTTP endpoints. Empty means they are
 	// disabled unless AllowUnauthenticatedMutations was set.
 	APIAuthToken                  string
@@ -113,7 +115,7 @@ func validateGatewayConfigs(cfg Config) error {
 	}
 	// A webhook-only Card config (just WebhookSecret) is valid; any actual
 	// gateway credentials require an endpoint.
-	if cfg.Card != nil && (cfg.Card.Endpoint != "" || cfg.Card.SecretKey != "") {
+	if cfg.Card != nil && (cfg.Card.Endpoint != "" || cfg.Card.SecretKey != "" || cfg.Card.Paystack) {
 		if err := cfg.Card.Validate(); err != nil {
 			return fmt.Errorf("invalid card config: %w", err)
 		}
@@ -136,7 +138,17 @@ func isNil(v any) bool {
 	}
 }
 
+// New constructs a hub with the default connection and migration timeouts.
 func New(cfg Config) (*PaymentHub, error) {
+	return NewContext(context.Background(), cfg)
+}
+
+// NewContext constructs a hub using ctx for database startup and migrations.
+// A caller-supplied store remains the caller's responsibility if startup fails.
+func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := validateGatewayConfigs(cfg); err != nil {
 		return nil, err
 	}
@@ -154,18 +166,22 @@ func New(cfg Config) (*PaymentHub, error) {
 			}
 		}
 	}
+	if cfg.Production && cfg.Airtel != nil && strings.TrimSpace(cfg.AirtelWebhookSecret) == "" && strings.TrimSpace(cfg.Airtel.WebhookSecret) == "" {
+		return nil, fmt.Errorf("production Airtel requires a webhook secret")
+	}
 	st := cfg.Store
 	if isNil(st) {
 		st = nil
 	}
-	if cfg.Production {
-		_, transactional := st.(store.AtomicTransactor)
-		_, reservable := st.(store.OperationReserver)
-		if !transactional || !reservable {
-			_ = st.Close()
-			return nil, fmt.Errorf("production requires a persistent store supporting transactions and operation reservations")
+	var opened []*sqlstore.Store
+	started := false
+	defer func() {
+		if !started {
+			for _, db := range opened {
+				_ = db.Close()
+			}
 		}
-	}
+	}()
 	if st == nil {
 		switch {
 		case cfg.SharedSQLDB != nil:
@@ -177,15 +193,24 @@ func New(cfg Config) (*PaymentHub, error) {
 			}
 			st = s
 		case cfg.DSN != "":
-			s, err := sqlstore.Open(cfg.Dialect, cfg.DSN, sqlstore.Options{
+			s, err := sqlstore.OpenContext(ctx, cfg.Dialect, cfg.DSN, sqlstore.Options{
 				TablePrefix: cfg.TablePrefix, SchemaName: cfg.SchemaName,
 			})
 			if err != nil {
 				return nil, err
 			}
+			opened = append(opened, s)
 			st = s
 		default:
 			st = nosql.NewMemoryStore()
+		}
+	}
+	if cfg.Production {
+		_, transactional := st.(store.AtomicTransactor)
+		_, reservable := st.(store.OperationReserver)
+		_, atomicAudit := st.(store.AtomicAuditAppender)
+		if !transactional || !reservable || !atomicAudit {
+			return nil, fmt.Errorf("production requires a persistent store supporting transactions, operation reservations, and atomic audit appends")
 		}
 	}
 
@@ -194,20 +219,19 @@ func New(cfg Config) (*PaymentHub, error) {
 		if audD == "" {
 			audD = cfg.Dialect
 		}
-		audSt, err := sqlstore.Open(audD, cfg.AuditDBDSN, sqlstore.Options{TablePrefix: "audit_"})
+		audSt, err := sqlstore.OpenContext(ctx, audD, cfg.AuditDBDSN, sqlstore.Options{TablePrefix: "audit_"})
 		if err != nil {
-			_ = st.Close()
 			return nil, err
 		}
+		opened = append(opened, audSt)
 		st = &store.SplitStore{Primary: st, Audit: audSt}
 	}
 
 	if cfg.AutoMigrate {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		err := st.Migrate(ctx)
+		migrationCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		err := st.Migrate(migrationCtx)
 		cancel()
 		if err != nil {
-			_ = st.Close()
 			return nil, err
 		}
 	}
@@ -277,12 +301,8 @@ func New(cfg Config) (*PaymentHub, error) {
 		if caps.AirtelTx == nil {
 			caps.AirtelTx = airtel
 		}
-		if airtelSecret == "" {
+		if strings.TrimSpace(airtelSecret) == "" {
 			airtelSecret = cfg.Airtel.WebhookSecret
-		}
-		if cfg.Production && strings.TrimSpace(airtelSecret) == "" {
-			_ = st.Close()
-			return nil, fmt.Errorf("production Airtel requires a webhook secret")
 		}
 	}
 	if cfg.Mpesa != nil && cfg.Mpesa.ConsumerKey != "" {
@@ -313,13 +333,15 @@ func New(cfg Config) (*PaymentHub, error) {
 		}
 	}
 	var cardSecret string
-	if cfg.Card != nil && cfg.Card.Endpoint != "" {
-		if card == nil {
+	var paystackWebhook *gateway.PaystackWebhookVerifier
+	if cfg.Card != nil {
+		cardSecret = cfg.Card.WebhookSecret
+		if card == nil && (cfg.Card.Endpoint != "" || cfg.Card.Paystack) {
 			card = gateway.NewCardGateway(*cfg.Card)
 		}
-		cardSecret = cfg.Card.WebhookSecret
-	} else if cfg.Card != nil {
-		cardSecret = cfg.Card.WebhookSecret
+		if cfg.Card.Paystack {
+			paystackWebhook = gateway.NewPaystackWebhookVerifier(*cfg.Card)
+		}
 	}
 	if stk == nil {
 		stk = mock
@@ -335,13 +357,26 @@ func New(cfg Config) (*PaymentHub, error) {
 	led := ledger.NewService(st)
 	rec := reconcile.NewService(st, aud)
 	eng := engine.NewWithCapabilities(st, led, aud, stk, b2c, card, caps)
+	started = true
 	return &PaymentHub{
 		Store: st, Audit: aud, Ledger: led, Reconcile: rec, Engine: eng, Production: cfg.Production,
-		CardSecret: cardSecret, MpesaWebhookSecret: cfg.MpesaWebhookSecret,
+		CardSecret: cardSecret, PaystackWebhook: paystackWebhook, MpesaWebhookSecret: cfg.MpesaWebhookSecret,
 		APIAuthToken: cfg.APIAuthToken, AllowUnauthenticatedMutations: cfg.AllowUnauthenticatedMutations,
 		AllowUnauthenticatedWebhooks: cfg.AllowUnauthenticatedWebhooks,
 		AirtelWebhookSecret:          airtelSecret, Airtel: airtel,
 	}, nil
+}
+
+// HandlePaystackCallback verifies the raw payload and applies a charge event.
+// A nil payment with no error means the signed event needs no ledger action.
+func (h *PaymentHub) HandlePaystackCallback(ctx context.Context, tenantID string, raw []byte, signature, legacySignature string) (*store.PaymentIntent, bool, error) {
+	if h == nil || h.PaystackWebhook == nil || h.Engine == nil {
+		return nil, false, engine.ErrProviderUnavailable
+	}
+	if !h.PaystackWebhook.Verify(raw, signature, legacySignature, time.Now()) {
+		return nil, false, gateway.ErrInvalidWebhookSignature
+	}
+	return h.Engine.HandlePaystackCharge(ctx, tenantID, raw)
 }
 
 func (h *PaymentHub) Close() error {

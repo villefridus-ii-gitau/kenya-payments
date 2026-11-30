@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/store"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
-	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
-	_ "github.com/kenya-payments/kenya-payments/store/sql/drivers"
+	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
+	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
+	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
 )
 
 func seedPayments(t testing.TB, st store.Store, n int) {

@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/money"
 )
 
 // MpesaConfig configures Safaricom Daraja 2.0 API (sandbox or live).
@@ -27,6 +27,10 @@ type MpesaConfig struct {
 	SecurityCredential string
 	B2CTimeoutURL      string
 	B2CResultURL       string
+	B2BTimeoutURL      string
+	B2BResultURL       string
+	ReversalTimeoutURL string
+	ReversalResultURL  string
 	Timeout            time.Duration
 }
 

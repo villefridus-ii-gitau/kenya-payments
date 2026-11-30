@@ -67,6 +67,19 @@ func (c AirtelConfig) Validate() error {
 }
 
 func (c CardConfig) Validate() error {
+	if c.Paystack {
+		if strings.TrimSpace(c.SecretKey) == "" {
+			return fmt.Errorf("Paystack requires a secret key")
+		}
+		for id, secret := range c.PaystackWebhookKeys {
+			if !strings.HasPrefix(id, "whk_") || !strings.HasPrefix(secret, "whsec_") || strings.TrimSpace(id) != id || strings.TrimSpace(secret) != secret {
+				return fmt.Errorf("Paystack webhook keys require whk_ IDs and whsec_ secrets")
+			}
+		}
+		if c.Endpoint == "" {
+			return nil // Use the Paystack initialization endpoint.
+		}
+	}
 	if strings.TrimSpace(c.Endpoint) == "" {
 		return fmt.Errorf("CardConfig.Endpoint is required")
 	}

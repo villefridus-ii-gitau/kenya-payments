@@ -6,7 +6,7 @@ import the module root and call the engine directly through `Client`.
 ## Go (recommended)
 
 ```go
-import kp "github.com/kenya-payments/kenya-payments"
+import kp "github.com/mwangigitau/kenya-payments"
 
 client, err := kp.NewClient(kp.Config{
     Dialect: kp.DialectSQLite, DSN: "payments.db", AutoMigrate: true,
@@ -24,6 +24,11 @@ See [`getting-started.md`](getting-started.md) and
 [`example_test.go`](../example_test.go). The `sdk/go` package is a thin
 compatibility facade (`sdk.NewHub`, `sdk.Mount`, `sdk.NewVerifier`); new code
 should use the module root.
+
+For application startup use `kp.NewClientContext(ctx, cfg)`. Use
+`errors.Is(err, kp.ErrOperationPending)` to detect an unresolved dispatch and
+`errors.As` with `*kp.OperationPendingError` to retrieve its operation ID.
+Read that ID with `client.GetProviderOperation(ctx, tenantID, id)`.
 
 ## Python
 
@@ -84,3 +89,10 @@ Helpers: `kesToCents`, `centsToKes`, `calculateKenyaVat`, `normalizeProvider`,
 Supply a bearer token for financial reads and writes and include the tenant
 identifier. Use HTTPS outside local development. Both clients reject redirects.
 Provider webhooks use separate authentication credentials.
+
+Use `provider_operation(tenant_id, operation_id)` in Python or
+`providerOperation(tenantId, operationId)` in TypeScript to read a B2B,
+reversal, or Airtel refund result. Keep the ID returned by the initiation
+request or its `409` response. In TypeScript read `error.payload.operation_id`
+from `KenyaPaymentsHTTPError`. In Python read the JSON body from
+`urllib.error.HTTPError`.

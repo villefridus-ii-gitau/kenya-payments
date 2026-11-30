@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/redaction"
-	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/redaction"
+	"github.com/mwangigitau/kenya-payments/store"
 )
 
 type Event struct {

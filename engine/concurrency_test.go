@@ -10,11 +10,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/audit"
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/store"
-	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
-	_ "github.com/kenya-payments/kenya-payments/store/sql/drivers"
+	"github.com/mwangigitau/kenya-payments/audit"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/store"
+	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
+	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
 )
 
 func TestConcurrentRefundAndPayoutAcrossSQLStores(t *testing.T) {

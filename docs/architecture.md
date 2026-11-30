@@ -18,7 +18,7 @@ The library supports four persistence modes:
 For SQL modes, import the bundled drivers once:
 
 ```go
-import _ "github.com/kenya-payments/kenya-payments/store/sql/drivers"
+import _ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
 ```
 
 The bundled PostgreSQL, MySQL, and SQLite drivers build without CGO. SQL Server
@@ -28,9 +28,9 @@ An existing SQL Server or Oracle installation can wrap its driver with
 
 ## Deployment and operations
 
-Set `Config.Production` for a live hub. It requires a store that supports
-transactions and operation reservations, rejects development authentication
-opt-outs, and requires explicit providers for the rails you use. Use one
+Set `Config.Production` for a live hub. It requires transactions, operation
+reservations, and atomic audit appends. It rejects development authentication
+opt-outs and requires explicit providers for the rails you use. Use one
 transactional database for payments, invoices, journals, webhooks, and audit.
 
 1. Run `kenya-payments migrate` with the target dialect, schema, and table prefix
@@ -46,7 +46,8 @@ transactional database for payments, invoices, journals, webhooks, and audit.
    webhook secret and API token. Keep the cross-tenant operator token within
    trusted backend services. Bind tenant callers from authenticated identity
    with `api.WithAuthenticatedTenant` and enforce permissions per route in host
-   middleware. Configure `WebhookTenantID` separately on each callback mount.
+   middleware. Configure `WebhookTenantID` on each mount that handles tenant-bound
+   provider deliveries.
 4. Enable each rail after confirming its callback and settlement flow against
    the provider sandbox. Compare the provider statement, stored records, and
    trial balance. See [Settlement coverage](mpesa-daraja-and-rails.md#settlement-coverage).
@@ -58,6 +59,17 @@ payment or payout reference, reconcile the result, and involve an operator
 before resubmitting with a new key. `pending` means the provider acknowledged
 the request and a further result may be needed. A crash between dispatch and
 its response can require provider-side investigation.
+
+Use `kp.NewClientContext(ctx, cfg)` to bound database startup and migration in
+your application's lifecycle. `Close` releases dedicated connections. A
+`SharedSQLDB` remains owned by the host. Custom stores implement
+`store.ProviderOperationStore` when they support B2B transfers or provider
+refunds and reversals.
+
+When upgrading from a version that booked Daraja B2B transfers and reversals
+at acceptance, drain and reconcile those outstanding requests before deploying.
+Run `migrate` to add the provider operation and correlation tables. Historical
+journals retain their original references. New journals use the operation ID.
 
 When exporting data, restrict access to payment, invoice, and payout fields
 that contain customer details. Back up the financial database and verify audit

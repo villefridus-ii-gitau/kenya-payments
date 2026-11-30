@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store"
 )
 
 var (

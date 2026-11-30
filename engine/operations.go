@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/money"
-	"github.com/kenya-payments/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/store"
 )
 
 var (
@@ -20,6 +20,23 @@ var (
 	// ErrProviderUnavailable indicates the rail has no configured provider.
 	ErrProviderUnavailable = errors.New("payment provider is not configured")
 )
+
+// OperationPendingError gives callers the identifier to reconcile after an
+// ambiguous dispatch. It matches ErrOperationPending with errors.Is.
+type OperationPendingError struct {
+	OperationID string
+	Cause       error
+}
+
+func (e *OperationPendingError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("%s (id %s): %v", ErrOperationPending, e.OperationID, e.Cause)
+	}
+	return fmt.Sprintf("%s (id %s)", ErrOperationPending, e.OperationID)
+}
+
+func (e *OperationPendingError) Is(target error) bool { return target == ErrOperationPending }
+func (e *OperationPendingError) Unwrap() error        { return e.Cause }
 
 func (e *Engine) requireProvider(provider any) error {
 	if _, mock := provider.(*gateway.MockGateway); e.caps.Production && mock {

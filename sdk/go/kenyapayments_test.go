@@ -7,10 +7,10 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/gateway"
-	sdk "github.com/kenya-payments/kenya-payments/sdk/go"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
-	"github.com/kenya-payments/kenya-payments/verify"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	sdk "github.com/mwangigitau/kenya-payments/sdk/go"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
+	"github.com/mwangigitau/kenya-payments/verify"
 )
 
 func TestTypedNilSDKConfigsFallBackSafely(t *testing.T) {

@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	sdk "github.com/kenya-payments/kenya-payments/sdk/go"
+	sdk "github.com/mwangigitau/kenya-payments/sdk/go"
 )
 
 func ExampleNewHub() {

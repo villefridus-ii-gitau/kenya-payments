@@ -14,13 +14,18 @@ platform_fee_revenue  CREDIT   7500
 merchant_revenue      CREDIT 142500
 ```
 
-`SUM(debits) == SUM(credits)` is enforced. If it does not balance, the journal is
-rejected and the payment is not marked settled.
+Debits and credits must balance in each currency. Each line records a debit or
+a credit. A failed journal leaves the payment unsettled.
 
 Refunds and partial reversals post the opposite entries for the reversed
 amount, and pro-rate the fee/ beneficiary split. The remaining balance is
 tracked on `PaymentIntent.ReversedCents`; only a full reversal marks the payment
 terminal.
+
+Provider reversals and refunds reserve a pending operation first. The final
+result controls when the ledger journal posts and uses the operation ID as its
+reference. A series of partial confirmations returns the original fee exactly
+when the payment is fully reversed.
 
 ## Kenya VAT
 

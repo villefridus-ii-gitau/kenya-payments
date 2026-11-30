@@ -14,12 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/audit"
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/ledger"
-	"github.com/kenya-payments/kenya-payments/money"
-	"github.com/kenya-payments/kenya-payments/store"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
+	"github.com/mwangigitau/kenya-payments/audit"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/ledger"
+	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
 )
 
 type STKPushRequest struct {
@@ -256,7 +256,7 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 	if err := validateFeeBps(req.PlatformFeeBps); err != nil {
 		return nil, err
 	}
-	cur := req.Currency
+	cur := strings.ToUpper(strings.TrimSpace(req.Currency))
 	if cur == "" {
 		cur = "KES"
 	}
@@ -274,6 +274,11 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 		PlatformFeeCents: fee, BeneficiaryCents: ben, BeneficiaryAccount: req.BeneficiaryAccount,
 		CustomerEmail: req.Email, Status: store.StatusCreated, CreatedAt: now, UpdatedAt: now,
 	}
+	reference := firstNonBlank(req.OrderReference, payID)
+	if card, ok := e.card.(*gateway.CardGateway); ok && card.Name() == "paystack" {
+		reference = gateway.PaystackReference(payID)
+		pi.Provider, pi.CheckoutRequestID = "paystack", reference
+	}
 	unlock := e.dispatchLock()
 	defer unlock()
 	if existing, err := e.preparePayment(ctx, pi); err != nil || existing != nil {
@@ -281,7 +286,7 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 	}
 	res, err := e.card.InitCheckout(ctx, gateway.CardCheckoutRequest{
 		TenantID: req.TenantID, PaymentID: payID, Email: req.Email,
-		AmountCents: req.AmountCents, Currency: cur, Reference: firstNonBlank(req.OrderReference, payID), CallbackURL: req.CallbackURL,
+		AmountCents: req.AmountCents, Currency: cur, Reference: reference, CallbackURL: req.CallbackURL,
 	})
 	if err != nil {
 		return nil, e.dispatchError(pi.ID, pi.IdempotencyKey != "", err)
@@ -307,6 +312,7 @@ func (e *Engine) completePaymentDispatch(ctx context.Context, pi *store.PaymentI
 			}
 			if current.Status != store.StatusCreated {
 				current.CheckoutRequestID, current.MerchantRequestID = pi.CheckoutRequestID, pi.MerchantRequestID
+				current.CheckoutURL = pi.CheckoutURL
 				current.Provider, current.UpdatedAt = pi.Provider, time.Now().UTC()
 				result = current
 			}
@@ -584,6 +590,9 @@ func (e *Engine) refundPayment(ctx context.Context, tenantID, paymentID, reason 
 	}
 	if pi.Status == store.StatusRefunded {
 		return pi, nil
+	}
+	if pi.PendingReversalID != "" {
+		return nil, ErrOperationPending
 	}
 	if pi.Status != store.StatusSucceeded || pi.ReversedCents != 0 {
 		return nil, fmt.Errorf("only succeeded payments can be refunded (status=%s)", pi.Status)

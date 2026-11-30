@@ -7,20 +7,20 @@ a `main.go` (or a test) and run.
 ## 1. Install
 
 ```bash
-go get github.com/kenya-payments/kenya-payments
+go get github.com/mwangigitau/kenya-payments
 ```
 
 Import the root package once. It contains all the public helpers, type aliases
 and the `Client` facade:
 
 ```go
-import kp "github.com/kenya-payments/kenya-payments"
+import kp "github.com/mwangigitau/kenya-payments"
 ```
 
 If you use SQL persistence, also import the bundled pure-Go drivers once:
 
 ```go
-import _ "github.com/kenya-payments/kenya-payments/store/sql/drivers"
+import _ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
 ```
 
 ## 2. Learn the three vocabulary words
@@ -51,7 +51,7 @@ import (
     "fmt"
     "log"
 
-    kp "github.com/kenya-payments/kenya-payments"
+    kp "github.com/mwangigitau/kenya-payments"
 )
 
 func main() {

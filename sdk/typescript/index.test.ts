@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { calculateKenyaVat, centsToKes, KenyaPaymentsClient, kesToCents, normalizeProvider, normalizeRouteCategory, PREDEFINED_ROUTES } from './index.ts';
+import { calculateKenyaVat, centsToKes, KenyaPaymentsClient, KenyaPaymentsHTTPError, kesToCents, normalizeProvider, normalizeRouteCategory, PREDEFINED_ROUTES } from './index.ts';
 
 test('money helpers & routes', () => {
   assert.equal(kesToCents(1500.5), 150050);
@@ -14,9 +14,33 @@ test('money helpers & routes', () => {
   assert.equal(normalizeProvider('M-Pesa'), 'mpesa');
   assert.equal(normalizeProvider('mpsea'), 'mpesa');
   assert.equal(normalizeProvider('Airtel Money'), 'airtel');
+  assert.equal(normalizeProvider('Paystack'), 'card');
   assert.deepEqual(calculateKenyaVat(100000, false), [16000, 116000]);
   assert.equal(normalizeRouteCategory('mpse'), 'mpesa');
   assert.equal(normalizeRouteCategory('M-Pesa'), 'mpesa');
+});
+
+test('pending operations preserve the operation ID and can be queried', async () => {
+  const srv = http.createServer((req, res) => {
+    const status = req.method === 'POST' ? 409 : 200;
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(status === 409 ? { error: 'awaiting confirmation', operation_id: 'op-test' } : { path: req.url, status: 'pending' }));
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const addr = srv.address();
+  if (!addr || typeof addr === 'string') throw new Error('bad addr');
+  const client = new KenyaPaymentsClient(`http://127.0.0.1:${addr.port}`);
+  try {
+    await assert.rejects(() => client.mpesaB2b({ tenant_id: 'tenant' }), (err) => {
+      return err instanceof KenyaPaymentsHTTPError && err.status === 409 && err.payload.operation_id === 'op-test';
+    });
+    assert.deepEqual(await client.providerOperation('tenant', 'op-test'), {
+      path: '/v1/provider-operations?tenant_id=tenant&operation_id=op-test',
+      status: 'pending',
+    });
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
 });
 
 test('client sends API auth token', async () => {

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	kp "github.com/kenya-payments/kenya-payments"
+	kp "github.com/mwangigitau/kenya-payments"
 )
 
 func TestNilClientNeverPanics(t *testing.T) {

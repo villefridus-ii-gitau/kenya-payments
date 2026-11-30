@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/money"
 )
 
 func TestMpesaFullEndpointSurface(t *testing.T) {

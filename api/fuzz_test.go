@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/api"
-	"github.com/kenya-payments/kenya-payments/payments"
+	"github.com/mwangigitau/kenya-payments/api"
+	"github.com/mwangigitau/kenya-payments/payments"
 )
 
 func FuzzHTTPSurface(f *testing.F) {

@@ -3,7 +3,7 @@
 // Everything needed for common Kenyan payment flows is available from this one
 // import, without having to know the layout of the internal sub-packages:
 //
-//	import kp "github.com/kenya-payments/kenya-payments"
+//	import kp "github.com/mwangigitau/kenya-payments"
 //
 //	client, err := kp.NewMemoryClient()          // zero-config, in-memory
 //	phone, err := kp.NormalizePhone("0712345678")
@@ -24,19 +24,19 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/kenya-payments/kenya-payments/api"
-	"github.com/kenya-payments/kenya-payments/audit"
-	"github.com/kenya-payments/kenya-payments/engine"
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/ledger"
-	"github.com/kenya-payments/kenya-payments/money"
-	"github.com/kenya-payments/kenya-payments/payments"
-	"github.com/kenya-payments/kenya-payments/reconcile"
-	"github.com/kenya-payments/kenya-payments/redaction"
-	"github.com/kenya-payments/kenya-payments/routes"
-	"github.com/kenya-payments/kenya-payments/store"
-	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
-	"github.com/kenya-payments/kenya-payments/verify"
+	"github.com/mwangigitau/kenya-payments/api"
+	"github.com/mwangigitau/kenya-payments/audit"
+	"github.com/mwangigitau/kenya-payments/engine"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/ledger"
+	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/payments"
+	"github.com/mwangigitau/kenya-payments/reconcile"
+	"github.com/mwangigitau/kenya-payments/redaction"
+	"github.com/mwangigitau/kenya-payments/routes"
+	"github.com/mwangigitau/kenya-payments/store"
+	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
+	"github.com/mwangigitau/kenya-payments/verify"
 )
 
 // ---------------------------------------------------------------------------
@@ -53,6 +53,10 @@ type (
 	CardInitRequest      = engine.CardInitRequest
 	CreateInvoiceRequest = engine.CreateInvoiceRequest
 	PayoutRequest        = engine.PayoutRequest
+	// ProviderOperation is a persisted B2B transfer or reversal.
+	ProviderOperation     = store.ProviderOperation
+	OperationPendingError = engine.OperationPendingError
+	AirtelConfirmation    = engine.AirtelConfirmation
 
 	STKResponse         = gateway.STKResponse
 	B2CResponse         = gateway.B2CResponse
@@ -130,12 +134,16 @@ type (
 // ---------------------------------------------------------------------------
 
 var (
-	ErrInvalidAmount      = money.ErrInvalidAmount
-	ErrInvalidKenyanPhone = money.ErrInvalidKenyanPhone
-	ErrUnbalancedJournal  = ledger.ErrUnbalancedJournal
-	ErrNotFound           = store.ErrNotFound
-	ErrNonWholeShilling   = money.ErrNonWholeShilling
-	ErrAmountMismatch     = money.ErrAmountMismatch
+	ErrInvalidAmount           = money.ErrInvalidAmount
+	ErrInvalidKenyanPhone      = money.ErrInvalidKenyanPhone
+	ErrUnbalancedJournal       = ledger.ErrUnbalancedJournal
+	ErrNotFound                = store.ErrNotFound
+	ErrNonWholeShilling        = money.ErrNonWholeShilling
+	ErrAmountMismatch          = money.ErrAmountMismatch
+	ErrOperationPending        = engine.ErrOperationPending
+	ErrIdempotencyConflict     = engine.ErrIdempotencyConflict
+	ErrProviderUnavailable     = engine.ErrProviderUnavailable
+	ErrInvalidWebhookSignature = gateway.ErrInvalidWebhookSignature
 	// ErrNilClient is returned by Client methods called on a nil client or an
 	// uninitialized client instead of panicking.
 	ErrNilClient = errors.New("client is not initialized")
@@ -302,6 +310,11 @@ func SuggestClosestPath(target string, candidates []string) string {
 // in-memory adapter; set AutoMigrate when using a SQL store.
 func New(cfg Config) (*Hub, error) { return payments.New(cfg) }
 
+// NewContext constructs a hub using ctx for database startup and migrations.
+func NewContext(ctx context.Context, cfg Config) (*Hub, error) {
+	return payments.NewContext(ctx, cfg)
+}
+
 // NewVerifier returns the end-to-end verification runner.
 func NewVerifier(opts VerifyOptions) *verify.Runner { return verify.NewRunner(opts) }
 
@@ -335,7 +348,12 @@ func (c *Client) hub() (*Hub, error) {
 
 // NewClient builds a Client from a Config.
 func NewClient(cfg Config) (*Client, error) {
-	hub, err := New(cfg)
+	return NewClientContext(context.Background(), cfg)
+}
+
+// NewClientContext constructs a client using ctx for database startup and migrations.
+func NewClientContext(ctx context.Context, cfg Config) (*Client, error) {
+	hub, err := NewContext(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -378,6 +396,15 @@ func (c *Client) CardCheckout(ctx context.Context, req CardInitRequest) (*Paymen
 		return nil, err
 	}
 	return h.Engine.InitiateCardCheckout(ctx, req)
+}
+
+// HandlePaystackCallback verifies signatures and settles a successful charge.
+func (c *Client) HandlePaystackCallback(ctx context.Context, tenantID string, raw []byte, signature, legacySignature string) (*PaymentIntent, bool, error) {
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.HandlePaystackCallback(ctx, tenantID, raw, signature, legacySignature)
 }
 
 // CreateInvoice creates a KRA-ready invoice with 16% VAT or a medical exemption.
@@ -527,6 +554,24 @@ func (c *Client) InitiateB2B(ctx context.Context, req B2BRequest) (*B2BResponse,
 	return h.Engine.InitiateB2B(ctx, req)
 }
 
+// GetProviderOperation reads a B2B, reversal, or refund state for one tenant.
+func (c *Client) GetProviderOperation(ctx context.Context, tenantID, operationID string) (*ProviderOperation, error) {
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.GetProviderOperation(ctx, tenantID, operationID)
+}
+
+// HandleB2BResult applies a raw result after the host has authenticated it.
+func (c *Client) HandleB2BResult(ctx context.Context, tenantID string, raw []byte) (*ProviderOperation, bool, error) {
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.Engine.HandleB2BResult(ctx, tenantID, raw)
+}
+
 // ReversePayment reverses a settled M-Pesa payment.
 func (c *Client) ReversePayment(ctx context.Context, req ReversalRequest) (*PaymentIntent, error) {
 	h, err := c.hub()
@@ -607,6 +652,24 @@ func (c *Client) AirtelRefund(ctx context.Context, req AirtelRefundRequest) (*Pa
 		return nil, err
 	}
 	return h.Engine.RefundAirtel(ctx, req)
+}
+
+// ConfirmAirtelRefund records a terminal result authenticated by the host.
+func (c *Client) ConfirmAirtelRefund(ctx context.Context, tenantID, operationID string, result AirtelConfirmation) (*ProviderOperation, bool, error) {
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.Engine.ConfirmAirtelRefund(ctx, tenantID, operationID, result)
+}
+
+// ConfirmAirtelPayout records a terminal result authenticated by the host.
+func (c *Client) ConfirmAirtelPayout(ctx context.Context, tenantID, payoutID string, result AirtelConfirmation) (*Payout, bool, error) {
+	h, err := c.hub()
+	if err != nil {
+		return nil, false, err
+	}
+	return h.Engine.ConfirmAirtelPayout(ctx, tenantID, payoutID, result)
 }
 
 // HandleAirtelCallback settles or fails a payment from an Airtel callback.

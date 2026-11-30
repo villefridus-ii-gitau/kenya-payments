@@ -39,6 +39,7 @@ PREDEFINED_ROUTES: Dict[str, str] = {
     "mpesa.c2b_simulate": "/v1/mpesa/c2b/simulate",
     "mpesa.b2b": "/v1/mpesa/b2b",
     "mpesa.reversal": "/v1/mpesa/reversal",
+    "operations.get": "/v1/provider-operations",
     "mpesa.status": "/v1/mpesa/transaction-status",
     "mpesa.balance": "/v1/mpesa/account-balance",
     "airtel.stk": "/v1/airtel/stk-push",
@@ -49,6 +50,7 @@ PREDEFINED_ROUTES: Dict[str, str] = {
     "webhooks.mpesa_stk": "/v1/webhooks/mpesa/stk",
     "webhooks.mpesa_c2b": "/v1/webhooks/mpesa/c2b",
     "webhooks.mpesa_b2c": "/v1/webhooks/mpesa/b2c",
+    "webhooks.mpesa_b2b": "/v1/webhooks/mpesa/b2b",
     "webhooks.mpesa_reversal": "/v1/webhooks/mpesa/reversal",
     "webhooks.airtel": "/v1/webhooks/airtel",
     "webhooks.card": "/v1/webhooks/card",
@@ -111,7 +113,7 @@ _PROVIDER_FAMILIES = {
     "mpesa": "mpesa", "mpesadaraja": "mpesa", "mpesastk": "mpesa",
     "mpesac2b": "mpesa", "mpesab2c": "mpesa", "safaricom": "mpesa",
     "airtel": "airtel", "airtelmoney": "airtel", "airtelmoneyke": "airtel",
-    "card": "card", "cardgateway": "card", "bank": "bank",
+    "card": "card", "cardgateway": "card", "paystack": "card", "bank": "bank",
     "bankpesalink": "bank", "pesalink": "bank",
 }
 
@@ -248,6 +250,11 @@ class KenyaPaymentsClient:
 
     def mpesa_b2b(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._request("POST", PREDEFINED_ROUTES["mpesa.b2b"], payload)
+
+    def provider_operation(self, tenant_id: str, operation_id: str) -> Dict[str, Any]:
+        return self._request("GET", PREDEFINED_ROUTES["operations.get"], params={
+            "tenant_id": tenant_id, "operation_id": operation_id,
+        })
 
     def mpesa_reversal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._request("POST", PREDEFINED_ROUTES["mpesa.reversal"], payload)

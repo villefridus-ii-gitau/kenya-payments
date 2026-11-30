@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"log"
 
-	kp "github.com/kenya-payments/kenya-payments"
+	kp "github.com/mwangigitau/kenya-payments"
 )
 
 // Example shows the intended single-import usage of the module.

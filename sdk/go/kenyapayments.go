@@ -4,17 +4,17 @@ package sdk
 import (
 	"net/http"
 
-	"github.com/kenya-payments/kenya-payments/api"
-	"github.com/kenya-payments/kenya-payments/engine"
-	"github.com/kenya-payments/kenya-payments/gateway"
-	"github.com/kenya-payments/kenya-payments/ledger"
-	"github.com/kenya-payments/kenya-payments/money"
-	"github.com/kenya-payments/kenya-payments/payments"
-	"github.com/kenya-payments/kenya-payments/reconcile"
-	"github.com/kenya-payments/kenya-payments/routes"
-	"github.com/kenya-payments/kenya-payments/store"
-	sqlstore "github.com/kenya-payments/kenya-payments/store/sql"
-	"github.com/kenya-payments/kenya-payments/verify"
+	"github.com/mwangigitau/kenya-payments/api"
+	"github.com/mwangigitau/kenya-payments/engine"
+	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/mwangigitau/kenya-payments/ledger"
+	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/payments"
+	"github.com/mwangigitau/kenya-payments/reconcile"
+	"github.com/mwangigitau/kenya-payments/routes"
+	"github.com/mwangigitau/kenya-payments/store"
+	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
+	"github.com/mwangigitau/kenya-payments/verify"
 )
 
 type Hub = payments.PaymentHub

@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/kenya-payments/kenya-payments/ledger"
-	"github.com/kenya-payments/kenya-payments/store"
-	"github.com/kenya-payments/kenya-payments/store/nosql"
+	"github.com/mwangigitau/kenya-payments/ledger"
+	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/mwangigitau/kenya-payments/store/nosql"
 )
 
 func TestUnknownAccountIsNotFoundAndEmptyTrialBalanceIsFlagged(t *testing.T) {
@@ -38,6 +38,22 @@ func TestUnknownAccountIsNotFoundAndEmptyTrialBalanceIsFlagged(t *testing.T) {
 	tb, err = svc.GetTrialBalance(ctx, "t", "KES")
 	if err != nil || !tb.HasPostings {
 		t.Fatalf("postings not flagged: %+v err=%v", tb, err)
+	}
+}
+
+func TestJournalRejectsCrossCurrencyImbalance(t *testing.T) {
+	service := ledger.NewService(nosql.NewMemoryStore())
+	lines := []store.LedgerLine{
+		{Account: "asset", Currency: "KES", DebitCents: 100},
+		{Account: "income", Currency: "USD", CreditCents: 100},
+	}
+	if _, err := service.PostJournal(t.Context(), "tenant", "test", "1", "", lines); !errors.Is(err, ledger.ErrUnbalancedJournal) {
+		t.Fatalf("cross-currency posting = %v", err)
+	}
+	lines = append(lines, store.LedgerLine{Account: "income", Currency: " kes ", CreditCents: 100},
+		store.LedgerLine{Account: "asset", Currency: "usd", DebitCents: 100})
+	if _, err := service.PostJournal(t.Context(), "tenant", "test", "2", "", lines); err != nil {
+		t.Fatalf("balanced posting = %v", err)
 	}
 }
 

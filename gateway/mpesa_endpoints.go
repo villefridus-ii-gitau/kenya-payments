@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-payments/kenya-payments/money"
+	"github.com/mwangigitau/kenya-payments/money"
 )
 
 const (
@@ -195,6 +195,7 @@ func (m *MpesaDaraja) SimulateC2B(ctx context.Context, req C2BSimulateRequest) (
 }
 
 type B2BRequest struct {
+	IdempotencyKey           string `json:"idempotency_key,omitempty"`
 	TenantID                 string `json:"tenant_id"`
 	OriginatorConversationID string `json:"originator_conversation_id"`
 	RecipientShortCode       string `json:"recipient_short_code"`
@@ -206,6 +207,9 @@ type B2BRequest struct {
 }
 
 type B2BResponse struct {
+	OperationID string `json:"operation_id,omitempty"`
+	// Status is pending until the provider confirms success or failure.
+	Status                   string `json:"status,omitempty"`
 	ConversationID           string `json:"conversation_id"`
 	OriginatorConversationID string `json:"originator_conversation_id"`
 	ResponseCode             string `json:"response_code"`
@@ -236,8 +240,8 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 		"PartyA":                   m.cfg.ShortCode,
 		"PartyB":                   req.RecipientShortCode,
 		"Remarks":                  defaultString(req.Remarks, "B2B transfer"),
-		"QueueTimeOutURL":          firstNonEmpty(req.QueueTimeOutURL, m.cfg.B2CTimeoutURL),
-		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL),
+		"QueueTimeOutURL":          firstNonEmpty(req.QueueTimeOutURL, m.cfg.B2BTimeoutURL, m.cfg.B2CTimeoutURL),
+		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2BResultURL, m.cfg.B2CResultURL),
 		"Occasion":                 req.OriginatorConversationID,
 	}, token, &out); err != nil {
 		return nil, err
@@ -247,21 +251,25 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 	}
 	return &B2BResponse{
 		ConversationID: out.ConversationID, OriginatorConversationID: out.OriginatorConversationID,
-		ResponseCode: out.ResponseCode, ResponseDescription: out.ResponseDescription,
+		ResponseCode: out.ResponseCode, ResponseDescription: out.ResponseDescription, Status: "pending",
 	}, nil
 }
 
 type ReversalRequest struct {
-	TenantID      string `json:"tenant_id"`
-	TransactionID string `json:"transaction_id"`
-	ReversalType  string `json:"reversal_type"` // ReversalFull or ReversalPartial
-	AmountCents   int64  `json:"amount_cents"`
-	Remarks       string `json:"remarks"`
-	ResultURL     string `json:"result_url"`
-	TimeoutURL    string `json:"timeout_url"`
+	IdempotencyKey           string `json:"idempotency_key,omitempty"`
+	OriginatorConversationID string `json:"-"`
+	TenantID                 string `json:"tenant_id"`
+	TransactionID            string `json:"transaction_id"`
+	ReversalType             string `json:"reversal_type"` // ReversalFull or ReversalPartial
+	AmountCents              int64  `json:"amount_cents"`
+	Remarks                  string `json:"remarks"`
+	ResultURL                string `json:"result_url"`
+	TimeoutURL               string `json:"timeout_url"`
 }
 
 type ReversalResponse struct {
+	// Confirmed is true only for providers that complete reversals synchronously.
+	Confirmed                bool   `json:"confirmed,omitempty"`
 	ConversationID           string `json:"conversation_id"`
 	OriginatorConversationID string `json:"originator_conversation_id"`
 	ResponseCode             string `json:"response_code"`
@@ -288,15 +296,15 @@ func (m *MpesaDaraja) Reverse(ctx context.Context, req ReversalRequest) (*Revers
 		return nil, err
 	}
 	payload := map[string]any{
-		"OriginatorConversationID": req.TransactionID + "-rev",
+		"OriginatorConversationID": defaultString(req.OriginatorConversationID, req.TransactionID+"-rev"),
 		"InitiatorName":            m.cfg.InitiatorName,
 		"SecurityCredential":       m.cfg.SecurityCredential,
 		"CommandID":                revType,
 		"TransactionID":            req.TransactionID,
 		"PartyA":                   m.cfg.ShortCode,
 		"Remarks":                  defaultString(req.Remarks, "Reversal"),
-		"QueueTimeOutURL":          firstNonEmpty(req.TimeoutURL, m.cfg.B2CTimeoutURL),
-		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL),
+		"QueueTimeOutURL":          firstNonEmpty(req.TimeoutURL, m.cfg.ReversalTimeoutURL, m.cfg.B2CTimeoutURL),
+		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.ReversalResultURL, m.cfg.B2CResultURL),
 		"Occasion":                 req.TransactionID,
 	}
 	if revType == ReversalPartial {

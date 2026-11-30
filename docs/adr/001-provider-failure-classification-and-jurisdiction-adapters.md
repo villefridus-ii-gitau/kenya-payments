@@ -11,8 +11,11 @@ rails were mixed into core payment logic.
 ## Decision
 - `gateway.ClassifyProviderError` separates business outcomes from outages.
 - `jurisdiction` adapters own per-country limits, rails and fail-closed lookups.
-- `kyc` levels and a fail-loud provider registry gate money movement.
+- Host applications can use `kyc` and `jurisdiction` before calling the engine.
+  The engine applies its rail-specific validation on dispatch.
 
 ## Consequences
-Retries are only attempted for transient failures. Adding a country requires a
-new adapter, not edits to the core flow. Unknown countries and providers deny.
+The classifier identifies failures eligible for a retry when the provider can
+deduplicate the request. Engine reservations hold an uncertain dispatch for
+reconciliation. The policy registries reject unknown countries and providers
+when the host calls them.
