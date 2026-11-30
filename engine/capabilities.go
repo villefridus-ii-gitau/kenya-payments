@@ -11,6 +11,7 @@ type Capabilities struct {
 	Reversal     gateway.MpesaReversalProvider
 	Status       gateway.TransactionStatusProvider
 	Balance      gateway.BalanceProvider
+	Hakikisha    gateway.HakikishaProvider
 	Airtel       gateway.STKProvider
 	Disbursement gateway.DisbursementProvider
 	Refund       gateway.RefundProvider

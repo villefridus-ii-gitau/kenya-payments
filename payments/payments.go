@@ -49,6 +49,9 @@ type Config struct {
 	StatusProvider   gateway.TransactionStatusProvider
 	BalanceProvider  gateway.BalanceProvider
 
+	// HakikishaProvider overrides the opt-in Daraja name lookups.
+	HakikishaProvider gateway.HakikishaProvider
+
 	// Airtel Money collection/disbursement configuration.
 	Airtel               *gateway.AirtelConfig
 	AirtelProvider       gateway.STKProvider
@@ -251,7 +254,8 @@ func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
 		Production: cfg.Production,
 		STKQuery:   cfg.STKQueryProvider, C2B: cfg.C2BProvider, B2B: cfg.B2BProvider,
 		Reversal: cfg.ReversalProvider, Status: cfg.StatusProvider, Balance: cfg.BalanceProvider,
-		Airtel: cfg.AirtelProvider, Disbursement: cfg.DisbursementProvider,
+		Hakikisha: cfg.HakikishaProvider,
+		Airtel:    cfg.AirtelProvider, Disbursement: cfg.DisbursementProvider,
 		Refund: cfg.RefundProvider, AirtelTx: cfg.AirtelTxProvider,
 	}
 	// A typed-nil capability must fall back to the mock, not panic later.
@@ -330,6 +334,9 @@ func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
 		}
 		if caps.Balance == nil {
 			caps.Balance = mp
+		}
+		if isNil(caps.Hakikisha) && (cfg.Mpesa.B2CHakikishaShortCode != "" || cfg.Mpesa.EnableB2BHakikisha) {
+			caps.Hakikisha = mp
 		}
 	}
 	var cardSecret string

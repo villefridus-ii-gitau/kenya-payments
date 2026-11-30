@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,15 +33,27 @@ type MpesaConfig struct {
 	ReversalTimeoutURL string
 	ReversalResultURL  string
 	Timeout            time.Duration
+
+	// B2CHakikishaShortCode enables customer name lookup for this approved shortcode.
+	B2CHakikishaShortCode string
+	// EnableB2BHakikisha enables Query Org Info for the configured Daraja app.
+	EnableB2BHakikisha bool
 }
 
 // MpesaDaraja implements STKProvider and B2CProvider against Safaricom Daraja 2.0.
 type MpesaDaraja struct {
-	cfg        MpesaConfig
-	client     *http.Client
-	mu         sync.Mutex
-	cachedTok  string
-	tokExpires time.Time
+	cfg          MpesaConfig
+	client       *http.Client
+	mu           sync.Mutex
+	cachedTok    string
+	tokExpires   time.Time
+	tokenRefresh *mpesaTokenRefresh
+}
+
+type mpesaTokenRefresh struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 func NewMpesaDaraja(cfg MpesaConfig) *MpesaDaraja {
@@ -62,58 +75,88 @@ func (m *MpesaDaraja) Password(ts time.Time) (password string, timestamp string)
 }
 
 func (m *MpesaDaraja) getOAuthToken(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	m.mu.Lock()
 	if m.cachedTok != "" && time.Now().Before(m.tokExpires) {
 		tok := m.cachedTok
 		m.mu.Unlock()
 		return tok, nil
 	}
+	refresh := m.tokenRefresh
+	if refresh == nil {
+		refresh = &mpesaTokenRefresh{done: make(chan struct{})}
+		m.tokenRefresh = refresh
+		// All waiters share one OAuth request bounded by the HTTP client timeout.
+		// A caller can cancel its wait without canceling the other waiters.
+		go m.refreshOAuthToken(context.WithoutCancel(ctx), refresh)
+	}
 	m.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-refresh.done:
+		return refresh.token, refresh.err
+	}
+}
 
+func (m *MpesaDaraja) refreshOAuthToken(ctx context.Context, refresh *mpesaTokenRefresh) {
+	token, ttl, err := m.fetchOAuthToken(ctx)
+	m.mu.Lock()
+	if err == nil {
+		m.cachedTok, m.tokExpires = token, time.Now().Add(ttl)
+	}
+	refresh.token, refresh.err = token, err
+	m.tokenRefresh = nil
+	close(refresh.done)
+	m.mu.Unlock()
+}
+
+func (m *MpesaDaraja) fetchOAuthToken(ctx context.Context) (string, time.Duration, error) {
 	endpoint := strings.TrimRight(m.cfg.BaseURL, "/") + "/oauth/v1/generate?grant_type=client_credentials"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	creds := base64.StdEncoding.EncodeToString([]byte(m.cfg.ConsumerKey + ":" + m.cfg.ConsumerSecret))
-	req.Header.Set("Authorization", "Basic "+creds)
+	req.SetBasicAuth(m.cfg.ConsumerKey, m.cfg.ConsumerSecret)
 
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 	raw, err := readProviderResponse(resp.Body)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseProviderError("mpesa", "oauth", resp.StatusCode, raw)
+		return "", 0, parseProviderError("mpesa", "oauth", resp.StatusCode, raw)
 	}
 	var out struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int64  `json:"expires_in"`
+		AccessToken string      `json:"access_token"`
+		ExpiresIn   json.Number `json:"expires_in"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || out.AccessToken == "" {
-		return "", fmt.Errorf("invalid Daraja OAuth response: %s", errorBody(raw))
+		return "", 0, fmt.Errorf("invalid Daraja OAuth response")
+	}
+	var seconds int64
+	if out.ExpiresIn != "" {
+		seconds, err = out.ExpiresIn.Int64()
+		if err != nil || seconds > math.MaxInt64/int64(time.Second) {
+			return "", 0, fmt.Errorf("invalid Daraja OAuth expiry")
+		}
 	}
 
-	// Honor the provider TTL, renewing a minute early. A fixed 50-minute TTL
-	// used to keep using short-lived tokens and cause recurring 401s.
-	ttl := time.Duration(out.ExpiresIn) * time.Second
-	switch {
-	case ttl <= 0:
-		ttl = 50 * time.Minute
-	case ttl <= 60*time.Second:
-		ttl /= 2
-	default:
-		ttl -= 60 * time.Second
+	// Honor quoted and numeric TTLs and renew early to allow for clock skew.
+	if seconds <= 0 {
+		return out.AccessToken, 50 * time.Minute, nil
 	}
-	m.mu.Lock()
-	m.cachedTok = out.AccessToken
-	m.tokExpires = time.Now().Add(ttl)
-	m.mu.Unlock()
-	return out.AccessToken, nil
+	ttl := time.Duration(seconds) * time.Second
+	if ttl <= time.Minute {
+		return out.AccessToken, ttl / 2, nil
+	}
+	return out.AccessToken, ttl - time.Minute, nil
 }
 
 func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STKResponse, error) {

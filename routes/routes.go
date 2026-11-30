@@ -36,6 +36,8 @@ const (
 	PathProviderOperations = "/v1/provider-operations"
 	PathMpesaStatus        = "/v1/mpesa/transaction-status"
 	PathMpesaBalance       = "/v1/mpesa/account-balance"
+	PathMpesaB2CHakikisha  = "/v1/mpesa/b2c/hakikisha"
+	PathMpesaB2BHakikisha  = "/v1/mpesa/b2b/hakikisha"
 	PathAirtelSTK          = "/v1/airtel/stk-push"
 	PathAirtelPayout       = "/v1/airtel/payout"
 	PathAirtelRefund       = "/v1/airtel/refund"
@@ -77,6 +79,8 @@ var registry = []RouteSpec{
 	{ID: "operations.get", Category: "payments", Method: "GET", Path: PathProviderOperations, Description: "Read a provider operation by ID"},
 	{ID: "mpesa.status", Category: "mpesa", Method: "POST", Path: PathMpesaStatus, Description: "Query M-Pesa transaction status"},
 	{ID: "mpesa.balance", Category: "mpesa", Method: "POST", Path: PathMpesaBalance, Description: "Query M-Pesa account balance"},
+	{ID: "mpesa.b2c_hakikisha", Category: "mpesa", Method: "POST", Path: PathMpesaB2CHakikisha, Description: "Look up the registered name before an M-Pesa B2C payout"},
+	{ID: "mpesa.b2b_hakikisha", Category: "mpesa", Method: "POST", Path: PathMpesaB2BHakikisha, Description: "Look up the M-Pesa organization for a till or shortcode"},
 	{ID: "airtel.stk", Category: "airtel", Method: "POST", Path: PathAirtelSTK, Description: "Initiate Airtel Money collection (STK/USSD prompt)"},
 	{ID: "airtel.payout", Category: "airtel", Method: "POST", Path: PathAirtelPayout, Description: "Disburse an Airtel Money B2C payout"},
 	{ID: "airtel.refund", Category: "airtel", Method: "POST", Path: PathAirtelRefund, Description: "Refund/reverse an Airtel Money collection"},

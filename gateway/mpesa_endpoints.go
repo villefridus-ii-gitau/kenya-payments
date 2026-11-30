@@ -18,6 +18,11 @@ const (
 	ReversalPartial       = "PartialReversal"
 	ResponseTypeCompleted = "Completed"
 	ResponseTypeCancelled = "Cancelled"
+
+	// MpesaIdentifierTill identifies a Lipa na M-Pesa or agent till number.
+	MpesaIdentifierTill = "2"
+	// MpesaIdentifierShortCode identifies an organization shortcode such as a Paybill.
+	MpesaIdentifierShortCode = "4"
 )
 
 // STKQueryResponse is the result of the Daraja STK Push query endpoint.
@@ -204,6 +209,20 @@ type B2BRequest struct {
 	Remarks                  string `json:"remarks"`
 	QueueTimeOutURL          string `json:"queue_timeout_url"`
 	ResultURL                string `json:"result_url"`
+	AccountReference         string `json:"account_reference,omitempty"`
+	// RecipientIdentifierType defaults to "4" (organization shortcode).
+	// Use "2" when RecipientShortCode is the recipient's till number.
+	RecipientIdentifierType string `json:"recipient_identifier_type,omitempty"`
+}
+
+// ValidateRecipientIdentifierType checks the type before a B2B operation is reserved.
+func (req B2BRequest) ValidateRecipientIdentifierType() error {
+	switch req.RecipientIdentifierType {
+	case "", MpesaIdentifierTill, MpesaIdentifierShortCode:
+		return nil
+	default:
+		return fmt.Errorf("recipient_identifier_type must be 2 or 4")
+	}
 }
 
 type B2BResponse struct {
@@ -221,6 +240,9 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 	if req.RecipientShortCode == "" || req.AmountCents <= 0 {
 		return nil, fmt.Errorf("recipient short code and positive amount are required")
 	}
+	if err := req.ValidateRecipientIdentifierType(); err != nil {
+		return nil, err
+	}
 	token, err := m.getOAuthToken(ctx)
 	if err != nil {
 		return nil, err
@@ -228,17 +250,21 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 	var out struct {
 		ConversationID           string `json:"ConversationID"`
 		OriginatorConversationID string `json:"OriginatorConversationID"`
+		OriginatorConverstionID  string `json:"OriginatorConverstionID"` // Daraja spelling
 		ResponseCode             string `json:"ResponseCode"`
 		ResponseDescription      string `json:"ResponseDescription"`
 	}
 	if err := m.do(ctx, "/mpesa/b2b/v1/paymentrequest", map[string]any{
 		"OriginatorConversationID": req.OriginatorConversationID,
-		"InitiatorName":            m.cfg.InitiatorName,
+		"Initiator":                m.cfg.InitiatorName,
 		"SecurityCredential":       m.cfg.SecurityCredential,
 		"CommandID":                defaultString(req.CommandID, "BusinessPayment"),
+		"SenderIdentifierType":     MpesaIdentifierShortCode,
+		"RecieverIdentifierType":   defaultString(req.RecipientIdentifierType, MpesaIdentifierShortCode),
 		"Amount":                   amountStringFromCents(req.AmountCents),
 		"PartyA":                   m.cfg.ShortCode,
 		"PartyB":                   req.RecipientShortCode,
+		"AccountReference":         req.AccountReference,
 		"Remarks":                  defaultString(req.Remarks, "B2B transfer"),
 		"QueueTimeOutURL":          firstNonEmpty(req.QueueTimeOutURL, m.cfg.B2BTimeoutURL, m.cfg.B2CTimeoutURL),
 		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2BResultURL, m.cfg.B2CResultURL),
@@ -250,7 +276,7 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 		return nil, err
 	}
 	return &B2BResponse{
-		ConversationID: out.ConversationID, OriginatorConversationID: out.OriginatorConversationID,
+		ConversationID: out.ConversationID, OriginatorConversationID: firstNonEmpty(out.OriginatorConversationID, out.OriginatorConverstionID),
 		ResponseCode: out.ResponseCode, ResponseDescription: out.ResponseDescription, Status: "pending",
 	}, nil
 }
@@ -329,11 +355,12 @@ func (m *MpesaDaraja) Reverse(ctx context.Context, req ReversalRequest) (*Revers
 }
 
 type TransactionStatusRequest struct {
-	TenantID      string `json:"tenant_id"`
-	TransactionID string `json:"transaction_id"`
-	Remarks       string `json:"remarks"`
-	ResultURL     string `json:"result_url"`
-	TimeoutURL    string `json:"timeout_url"`
+	TenantID               string `json:"tenant_id"`
+	TransactionID          string `json:"transaction_id"`
+	Remarks                string `json:"remarks"`
+	ResultURL              string `json:"result_url"`
+	TimeoutURL             string `json:"timeout_url"`
+	OriginalConversationID string `json:"original_conversation_id,omitempty"`
 }
 
 type TransactionStatusResponse struct {
@@ -345,8 +372,10 @@ type TransactionStatusResponse struct {
 
 // TransactionStatus queries the state of an M-Pesa transaction.
 func (m *MpesaDaraja) TransactionStatus(ctx context.Context, req TransactionStatusRequest) (*TransactionStatusResponse, error) {
-	if strings.TrimSpace(req.TransactionID) == "" {
-		return nil, fmt.Errorf("transaction ID is required")
+	req.TransactionID = strings.TrimSpace(req.TransactionID)
+	req.OriginalConversationID = strings.TrimSpace(req.OriginalConversationID)
+	if req.TransactionID == "" && req.OriginalConversationID == "" {
+		return nil, fmt.Errorf("transaction_id or original_conversation_id is required")
 	}
 	token, err := m.getOAuthToken(ctx)
 	if err != nil {
@@ -359,16 +388,17 @@ func (m *MpesaDaraja) TransactionStatus(ctx context.Context, req TransactionStat
 		ResponseDescription      string `json:"ResponseDescription"`
 	}
 	if err := m.do(ctx, "/mpesa/transactionstatus/v1/query", map[string]any{
-		"OriginatorConversationID": req.TransactionID + "-status",
-		"InitiatorName":            m.cfg.InitiatorName,
-		"SecurityCredential":       m.cfg.SecurityCredential,
-		"CommandID":                "TransactionStatusQuery",
-		"TransactionID":            req.TransactionID,
-		"PartyA":                   m.cfg.ShortCode,
-		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL),
-		"QueueTimeOutURL":          firstNonEmpty(req.TimeoutURL, m.cfg.B2CTimeoutURL),
-		"Remarks":                  defaultString(req.Remarks, "Status query"),
-		"Occasion":                 req.TransactionID,
+		"Initiator":              m.cfg.InitiatorName,
+		"SecurityCredential":     m.cfg.SecurityCredential,
+		"CommandID":              "TransactionStatusQuery",
+		"TransactionID":          req.TransactionID,
+		"OriginalConversationID": req.OriginalConversationID,
+		"PartyA":                 m.cfg.ShortCode,
+		"IdentifierType":         MpesaIdentifierShortCode,
+		"ResultURL":              firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL),
+		"QueueTimeOutURL":        firstNonEmpty(req.TimeoutURL, m.cfg.B2CTimeoutURL),
+		"Remarks":                defaultString(req.Remarks, "Status query"),
+		"Occasion":               firstNonEmpty(req.TransactionID, req.OriginalConversationID),
 	}, token, &out); err != nil {
 		return nil, err
 	}
@@ -409,10 +439,11 @@ func (m *MpesaDaraja) AccountBalance(ctx context.Context, req AccountBalanceRequ
 	}
 	if err := m.do(ctx, "/mpesa/accountbalance/v1/query", map[string]any{
 		"OriginatorConversationID": "balance-" + strconv.FormatInt(time.Now().UnixNano(), 10),
-		"InitiatorName":            m.cfg.InitiatorName,
+		"Initiator":                m.cfg.InitiatorName,
 		"SecurityCredential":       m.cfg.SecurityCredential,
 		"CommandID":                "AccountBalance",
 		"PartyA":                   m.cfg.ShortCode,
+		"IdentifierType":           MpesaIdentifierShortCode,
 		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL),
 		"QueueTimeOutURL":          firstNonEmpty(req.TimeoutURL, m.cfg.B2CTimeoutURL),
 		"Remarks":                  defaultString(req.Remarks, "Balance query"),

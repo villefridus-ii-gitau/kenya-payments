@@ -21,6 +21,19 @@ func TestMpesaFullEndpointSurface(t *testing.T) {
 		default:
 		}
 		w.Header().Set("Content-Type", "application/json")
+		checkFields := func(want map[string]string) {
+			t.Helper()
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+			for key, expected := range want {
+				if got, ok := body[key]; !ok || got != expected {
+					t.Errorf("%s %s = %q, want %q", r.URL.Path, key, got, expected)
+				}
+			}
+		}
 		switch r.URL.Path {
 		case "/oauth/v1/generate":
 			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3599}`))
@@ -31,12 +44,20 @@ func TestMpesaFullEndpointSurface(t *testing.T) {
 		case "/mpesa/c2b/v1/simulate":
 			_, _ = w.Write([]byte(`{"ConversationID":"AG_SIM","ResponseCode":"0"}`))
 		case "/mpesa/b2b/v1/paymentrequest":
-			_, _ = w.Write([]byte(`{"ConversationID":"AG_B2B","ResponseCode":"0"}`))
+			checkFields(map[string]string{
+				"Initiator": "init", "CommandID": "BusinessPayBill", "PartyB": "600000",
+				"SenderIdentifierType": "4", "RecieverIdentifierType": "4", "AccountReference": "INV-B2B",
+			})
+			_, _ = w.Write([]byte(`{"ConversationID":"AG_B2B","OriginatorConverstionID":"b2b-1","ResponseCode":"0"}`))
 		case "/mpesa/reversal/v1/request":
 			_, _ = w.Write([]byte(`{"ConversationID":"AG_REV","ResponseCode":"0"}`))
 		case "/mpesa/transactionstatus/v1/query":
+			checkFields(map[string]string{
+				"Initiator": "init", "IdentifierType": "4", "TransactionID": "", "OriginalConversationID": "AG_B2B",
+			})
 			_, _ = w.Write([]byte(`{"ConversationID":"AG_STS","ResponseCode":"0"}`))
 		case "/mpesa/accountbalance/v1/query":
+			checkFields(map[string]string{"Initiator": "init", "IdentifierType": "4", "PartyA": "174379"})
 			_, _ = w.Write([]byte(`{"ConversationID":"AG_BAL","ResponseCode":"0"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -63,15 +84,18 @@ func TestMpesaFullEndpointSurface(t *testing.T) {
 	if err != nil || sim.ResponseCode != "0" {
 		t.Fatalf("SimulateC2B: %+v err=%v", sim, err)
 	}
-	b2b, err := mp.SendB2B(ctx, B2BRequest{OriginatorConversationID: "b2b-1", RecipientShortCode: "600000", AmountCents: 50000})
-	if err != nil || b2b.ConversationID != "AG_B2B" {
+	b2b, err := mp.SendB2B(ctx, B2BRequest{
+		OriginatorConversationID: "b2b-1", RecipientShortCode: "600000", AmountCents: 50000,
+		CommandID: "BusinessPayBill", AccountReference: "INV-B2B",
+	})
+	if err != nil || b2b.ConversationID != "AG_B2B" || b2b.OriginatorConversationID != "b2b-1" {
 		t.Fatalf("SendB2B: %+v err=%v", b2b, err)
 	}
 	rev, err := mp.Reverse(ctx, ReversalRequest{TransactionID: "RKT1", ReversalType: ReversalFull})
 	if err != nil || rev.ConversationID != "AG_REV" {
 		t.Fatalf("Reverse: %+v err=%v", rev, err)
 	}
-	sts, err := mp.TransactionStatus(ctx, TransactionStatusRequest{TransactionID: "RKT1"})
+	sts, err := mp.TransactionStatus(ctx, TransactionStatusRequest{OriginalConversationID: "AG_B2B"})
 	if err != nil || sts.ConversationID != "AG_STS" {
 		t.Fatalf("TransactionStatus: %+v err=%v", sts, err)
 	}

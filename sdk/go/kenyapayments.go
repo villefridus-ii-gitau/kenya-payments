@@ -42,6 +42,11 @@ type (
 	C2BSimulateRequest      = gateway.C2BSimulateRequest
 	C2BCallback             = gateway.C2BCallback
 	B2BRequest              = gateway.B2BRequest
+	B2CHakikishaRequest     = gateway.B2CHakikishaRequest
+	B2CHakikishaResponse    = gateway.B2CHakikishaResponse
+	B2BHakikishaRequest     = gateway.B2BHakikishaRequest
+	B2BHakikishaResponse    = gateway.B2BHakikishaResponse
+	C2BHakikishaConfig      = api.C2BHakikishaConfig
 	ReversalRequest         = gateway.ReversalRequest
 	ResultCallback          = gateway.ResultCallback
 	STKQueryResponse        = gateway.STKQueryResponse
@@ -71,6 +76,10 @@ func NewHub(cfg Config) (*Hub, error) { return payments.New(cfg) }
 
 func Mount(mux *http.ServeMux, h *Hub, opts MountOptions) (*api.Server, error) {
 	return api.Mount(mux, h, opts)
+}
+
+func NewC2BHakikishaHandler(cfg C2BHakikishaConfig) (http.Handler, error) {
+	return api.NewC2BHakikishaHandler(cfg)
 }
 
 func NewVerifier(opts verify.Options) *verify.Runner { return verify.NewRunner(opts) }

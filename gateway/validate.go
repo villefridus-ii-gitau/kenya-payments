@@ -45,6 +45,9 @@ func (c MpesaConfig) Validate() error {
 	if strings.TrimSpace(c.ShortCode) == "" {
 		return fmt.Errorf("MpesaConfig.ShortCode is required")
 	}
+	if c.B2CHakikishaShortCode != "" && !validHakikishaIdentifier(c.B2CHakikishaShortCode) {
+		return fmt.Errorf("MpesaConfig.B2CHakikishaShortCode must be numeric")
+	}
 	return nil
 }
 

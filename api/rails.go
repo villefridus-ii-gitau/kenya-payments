@@ -22,6 +22,8 @@ func (s *Server) registerRailRoutes() {
 	s.mux.HandleFunc(routes.PathProviderOperations, getOnly(s.handleProviderOperation))
 	s.mux.HandleFunc(routes.PathMpesaStatus, s.handleMpesaStatus)
 	s.mux.HandleFunc(routes.PathMpesaBalance, s.handleMpesaBalance)
+	s.mux.HandleFunc(routes.PathMpesaB2CHakikisha, s.handleB2CHakikisha)
+	s.mux.HandleFunc(routes.PathMpesaB2BHakikisha, s.handleB2BHakikisha)
 	s.mux.HandleFunc(routes.PathAirtelSTK, s.handleAirtelSTK)
 	s.mux.HandleFunc(routes.PathAirtelPayout, s.handleAirtelPayout)
 	s.mux.HandleFunc(routes.PathAirtelRefund, s.handleAirtelRefund)

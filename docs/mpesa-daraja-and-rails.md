@@ -19,13 +19,15 @@ product and sandbox credential against the [Daraja developer portal](https://dev
 
 | Operation | Method | Daraja path |
 |---|---|---|
-| OAuth token (cached using provider `expires_in`, renewed early) | `GET` | `/oauth/v1/generate?grant_type=client_credentials` |
+| OAuth token (cached with early renewal and one refresh per adapter) | `GET` | `/oauth/v1/generate?grant_type=client_credentials` |
 | STK Push | `InitiateSTKPush` | `/mpesa/stkpush/v1/processrequest` |
 | STK Push query | `QuerySTKPush` | `/mpesa/stkpushquery/v1/query` |
 | C2B URL registration | `RegisterC2BURLs` | `/mpesa/c2b/v1/registerurl` |
 | C2B simulation (sandbox) | `SimulateC2B` | `/mpesa/c2b/v1/simulate` |
 | B2C payout | `SendB2C` | `/mpesa/b2c/v3/paymentrequest` |
+| B2C Hakikisha | `B2CHakikisha` | `/mpesa/b2c/hakikisha/v1/hakikisha` |
 | B2B transfer | `SendB2B` | `/mpesa/b2b/v1/paymentrequest` |
+| B2B Hakikisha (Query Org Info) | `B2BHakikisha` | `/sfcverify/v1/query/info` |
 | Full/partial reversal | `Reverse` | `/mpesa/reversal/v1/request` |
 | Transaction status | `TransactionStatus` | `/mpesa/transactionstatus/v1/query` |
 | Account balance | `AccountBalance` | `/mpesa/accountbalance/v1/query` |
@@ -34,6 +36,118 @@ Callbacks are normalized by `ParseSTKCallback`, `ParseC2BCallback`, `ParseB2CRes
 `ParseReversalResult`, `ParseB2BResult` and the generic `ParseResultCallback`.
 The SQL-backed settlement handlers commit the journal, status, and replay
 record in a single transaction within the same database.
+
+## M-Pesa Hakikisha
+
+Hakikisha resolves the recipient's name before payment. Ask Safaricom to
+enable the required product for your Daraja app and confirm the approved
+shortcode, environment, and callback URLs. The outbound lookups are disabled
+until configured and use the adapter's OAuth credentials.
+[Daraja developer portal](https://developer.safaricom.co.ke/)
+
+### Check a payout or transfer recipient
+
+Set `MpesaConfig.B2CHakikishaShortCode` to the approved merchant shortcode
+to enable B2C. A lookup accepts a Kenyan mobile number and returns
+`DisplayName` along with the provider's name components. Safaricom can mask
+the middle and last names. Display the result with the masking intact.
+[B2C Hakikisha portal contract reference](https://github.com/kepas-tech/daraja-js/blob/d5291e7/docs/specs/b2c-hakikisha.md)
+
+Set `MpesaConfig.EnableB2BHakikisha` to enable Query Org Info. Pass
+`kp.MpesaIdentifierTill` (`"2"`) for a till or `kp.MpesaIdentifierShortCode`
+(`"4"`) for an organization shortcode. Keep the identifier as a string.
+The result returns the organization name, its registered shortcode, and the
+charge profile ID when supplied. A till can resolve to its organization
+shortcode.
+[Premisave Query Org Info implementation](https://github.com/peacemakerbill/premisave-wallet-service/blob/5adc77d/src/main/java/com/premisave/wallet/service/MpesaService.java)
+
+```go
+customer, err := client.B2CHakikisha(ctx, kp.B2CHakikishaRequest{
+    TenantID: tenantID, Phone: phone,
+})
+if err != nil {
+    return err
+}
+// Show customer.DisplayName before offering the payout.
+
+organization, err := client.B2BHakikisha(ctx, kp.B2BHakikishaRequest{
+    TenantID: tenantID, IdentifierType: kp.MpesaIdentifierShortCode,
+    Identifier: paybill,
+})
+if err != nil {
+    return err
+}
+// Show organization.OrganizationName before offering the transfer.
+```
+
+These read-only lookups run before the separate payment and settlement flows.
+The HTTP routes require an operator credential and set `Cache-Control: no-store`.
+The Daraja adapter redacts names and phone numbers from errors. Keep them out
+of application request and response logs.
+
+### Host C2B Paybill name lookup
+
+Use one `kp.NewC2BHakikishaHandler` per approved Paybill. Safaricom sends
+`POST /oauth2/v1/generate?grant_type=client_credentials` with Basic Auth and
+receives an opaque `access_token` and a quoted `expires_in` in seconds.
+It posts `requestId`, `timestamp`, `accountNumber`, and `shortcode` to
+`/api/v1/c2b/hakikisha/name-lookup` with that Bearer token. The handler
+authenticates the caller, checks the Paybill, then calls the host's resolver.
+It echoes the request fields with `accountName` on success.
+[Premisave C2B Hakikisha API reference](https://github.com/peacemakerbill/premisave-c2b-hakikisha-service-m-pesa/blob/df731aa/README.md#api-reference)
+
+```go
+func mountHakikisha(
+    mux *http.ServeMux,
+    tokenKey []byte,
+    resolve func(context.Context, string) (string, error),
+) error {
+    handler, err := kp.NewC2BHakikishaHandler(kp.C2BHakikishaConfig{
+        ShortCode: os.Getenv("MPESA_HAKIKISHA_PAYBILL"),
+        Username:  os.Getenv("MPESA_HAKIKISHA_USERNAME"),
+        Password:  os.Getenv("MPESA_HAKIKISHA_PASSWORD"),
+        TokenKey:  tokenKey,
+        ResolveAccountName: resolve,
+    })
+    if err != nil {
+        return err
+    }
+    mux.Handle("/safaricom/", http.StripPrefix("/safaricom", handler))
+    return nil
+}
+```
+
+Give Safaricom the HTTPS URLs with the host's prefix. Scope `resolve` to this
+tenant and Paybill. It receives the account number as entered. Return an
+empty name with no error for an unknown, inactive, or ambiguous account.
+The handler returns `400` for unknown accounts or mismatched Paybills, `422`
+for missing fields, and `500` for resolver failures.
+This handler can be hosted independently of the payment hub and its C2B
+validation and confirmation URLs.
+
+Supply at least 32 random bytes from a secret store for `TokenKey`. Share
+the key and credentials across replicas of the same mount. Tokens expire
+after five minutes by default and are invalidated when the key or credentials
+rotate. Apply request rate limits on the HTTPS ingress and redact
+`Authorization` and lookup bodies from its logs.
+
+### Daraja compatibility from the repository review
+
+For transfers, set `B2BRequest.CommandID` to the provisioned B2B command and
+pass `AccountReference` for a Paybill transfer. Sender and recipient identifier
+types default to the organization shortcode type. Set
+`RecipientIdentifierType` when providing a till. Transaction Status accepts
+the M-Pesa receipt in `TransactionID` or a provider conversation reference in
+`OriginalConversationID`. It and Account Balance send the shortcode
+identifier type with the initiator.
+[Safaricom PHP SDK](https://github.com/safaricom/mpesa-php-sdk/blob/master/src/Mpesa.php)
+[Premisave Daraja client](https://github.com/peacemakerbill/premisave-wallet-service/blob/5adc77d/src/main/java/com/premisave/wallet/service/MpesaService.java)
+
+For C2B URL registration, use provider-facing paths without the word
+`mpesa` if your Daraja environment rejects it. Keep a separate validation
+endpoint and forward confirmations from the trusted ingress to the library's
+C2B webhook.
+[Premisave C2B callback controller](https://github.com/peacemakerbill/premisave-wallet-service/blob/5adc77d/src/main/java/com/premisave/wallet/controller/MpesaC2BCallbackController.java)
 
 ## Implemented Airtel Money endpoints (`gateway.AirtelMoney`)
 

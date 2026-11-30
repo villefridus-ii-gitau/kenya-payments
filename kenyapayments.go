@@ -75,6 +75,12 @@ type (
 	C2BCallback               = gateway.C2BCallback
 	B2BRequest                = gateway.B2BRequest
 	B2BResponse               = gateway.B2BResponse
+	B2CHakikishaRequest       = gateway.B2CHakikishaRequest
+	B2CHakikishaResponse      = gateway.B2CHakikishaResponse
+	B2BHakikishaRequest       = gateway.B2BHakikishaRequest
+	B2BHakikishaResponse      = gateway.B2BHakikishaResponse
+	HakikishaProvider         = gateway.HakikishaProvider
+	C2BHakikishaConfig        = api.C2BHakikishaConfig
 	ReversalRequest           = gateway.ReversalRequest
 	ReversalResponse          = gateway.ReversalResponse
 	TransactionStatusRequest  = gateway.TransactionStatusRequest
@@ -144,12 +150,21 @@ var (
 	ErrIdempotencyConflict     = engine.ErrIdempotencyConflict
 	ErrProviderUnavailable     = engine.ErrProviderUnavailable
 	ErrInvalidWebhookSignature = gateway.ErrInvalidWebhookSignature
+
+	ErrHakikishaUnavailable       = gateway.ErrHakikishaUnavailable
+	ErrInvalidHakikishaIdentifier = gateway.ErrInvalidHakikishaIdentifier
+
 	// ErrNilClient is returned by Client methods called on a nil client or an
 	// uninitialized client instead of panicking.
 	ErrNilClient = errors.New("client is not initialized")
 )
 
 const (
+	MpesaIdentifierTill      = gateway.MpesaIdentifierTill
+	MpesaIdentifierShortCode = gateway.MpesaIdentifierShortCode
+	C2BHakikishaTokenPath    = api.C2BHakikishaTokenPath
+	C2BHakikishaLookupPath   = api.C2BHakikishaLookupPath
+
 	// MinAmountCents / MaxAmountCents are the CBK/Safaricom per-transaction limits.
 	MinAmountCents int64 = money.MinMpesaCents
 	MaxAmountCents int64 = money.MaxMpesaSingleTxCents
@@ -325,6 +340,11 @@ func Mount(mux *http.ServeMux, hub *Hub, opts MountOptions) (*Server, error) {
 
 // Handler returns the hub's HTTP handler for direct use with http.Server.
 func Handler(hub *Hub) http.Handler { return api.NewServer(hub) }
+
+// NewC2BHakikishaHandler serves Safaricom's token and account name requests.
+func NewC2BHakikishaHandler(cfg C2BHakikishaConfig) (http.Handler, error) {
+	return api.NewC2BHakikishaHandler(cfg)
+}
 
 // Client is the ergonomic facade over Hub. It gives one import and one type
 // for all stateful payment operations.
@@ -552,6 +572,24 @@ func (c *Client) InitiateB2B(ctx context.Context, req B2BRequest) (*B2BResponse,
 		return nil, err
 	}
 	return h.Engine.InitiateB2B(ctx, req)
+}
+
+// B2CHakikisha looks up the registered name before a B2C payout.
+func (c *Client) B2CHakikisha(ctx context.Context, req B2CHakikishaRequest) (*B2CHakikishaResponse, error) {
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.B2CHakikisha(ctx, req)
+}
+
+// B2BHakikisha looks up the organization registered for a till or shortcode.
+func (c *Client) B2BHakikisha(ctx context.Context, req B2BHakikishaRequest) (*B2BHakikishaResponse, error) {
+	h, err := c.hub()
+	if err != nil {
+		return nil, err
+	}
+	return h.Engine.B2BHakikisha(ctx, req)
 }
 
 // GetProviderOperation reads a B2B, reversal, or refund state for one tenant.

@@ -25,6 +25,8 @@ export const PREDEFINED_ROUTES = {
   'operations.get': '/v1/provider-operations',
   'mpesa.status': '/v1/mpesa/transaction-status',
   'mpesa.balance': '/v1/mpesa/account-balance',
+  'mpesa.b2c_hakikisha': '/v1/mpesa/b2c/hakikisha',
+  'mpesa.b2b_hakikisha': '/v1/mpesa/b2b/hakikisha',
   'airtel.stk': '/v1/airtel/stk-push',
   'airtel.payout': '/v1/airtel/payout',
   'airtel.refund': '/v1/airtel/refund',
@@ -268,6 +270,18 @@ export class KenyaPaymentsClient {
 
   async mpesaBalance(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.request('POST', PREDEFINED_ROUTES['mpesa.balance'], payload);
+  }
+
+  async mpesaB2cHakikisha(tenantId: string, phone: string): Promise<Record<string, unknown>> {
+    return this.request('POST', PREDEFINED_ROUTES['mpesa.b2c_hakikisha'], {
+      tenant_id: tenantId, phone,
+    });
+  }
+
+  async mpesaB2bHakikisha(tenantId: string, identifierType: '2' | '4', identifier: string): Promise<Record<string, unknown>> {
+    return this.request('POST', PREDEFINED_ROUTES['mpesa.b2b_hakikisha'], {
+      tenant_id: tenantId, identifier_type: identifierType, identifier,
+    });
   }
 
   // -- Airtel Money rails --------------------------------------------------

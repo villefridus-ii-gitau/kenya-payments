@@ -55,6 +55,7 @@ M-Pesa you must supply `BaseURL`, `ConsumerKey`, `ConsumerSecret`, `ShortCode`,
 
 - **Integer-Cent KES Math, CBK Limits & KRA VAT** ([`money/money.go`](money/money.go)): Exact minor-unit arithmetic (`int64` cents), Safaricom/CBK `KES 1`–`KES 250,000` validation, Kenya **16% VAT** vs **medical VAT-exempt** calculation, and exact basis-point marketplace split math.
 - **Daraja and Airtel Money adapters** with OAuth token caching, collections, disbursements, status and balance queries, and normalized webhooks. See the [provider endpoint and settlement coverage](docs/mpesa-daraja-and-rails.md).
+- **M-Pesa Hakikisha** with B2C and B2B recipient lookups and a partner-hosted C2B Paybill name lookup. See the [Hakikisha setup guide](docs/mpesa-daraja-and-rails.md#m-pesa-hakikisha).
 - **Double-Entry General Ledger & Statement Reconciliation** ([`ledger/`](ledger/ledger.go), [`reconcile/`](reconcile/reconcile.go)): Strictly enforces `SUM(debits) == SUM(credits)` (`ErrUnbalancedJournal`), automated Trial Balance auditing, and settlement discrepancy detection.
 - **Database-Agnostic Persistence** ([`store/`](store/store.go)): Shared host SQL DB (`kp_` prefix), Dedicated Finance DB, Split Audit DB (`store.SplitStore`), or NoSQL / In-Memory.
 - **Tamper-evident SHA-256 audit chain** with [PII redaction](redaction/redaction.go).

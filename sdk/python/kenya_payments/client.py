@@ -42,6 +42,8 @@ PREDEFINED_ROUTES: Dict[str, str] = {
     "operations.get": "/v1/provider-operations",
     "mpesa.status": "/v1/mpesa/transaction-status",
     "mpesa.balance": "/v1/mpesa/account-balance",
+    "mpesa.b2c_hakikisha": "/v1/mpesa/b2c/hakikisha",
+    "mpesa.b2b_hakikisha": "/v1/mpesa/b2b/hakikisha",
     "airtel.stk": "/v1/airtel/stk-push",
     "airtel.payout": "/v1/airtel/payout",
     "airtel.refund": "/v1/airtel/refund",
@@ -264,6 +266,16 @@ class KenyaPaymentsClient:
 
     def mpesa_balance(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._request("POST", PREDEFINED_ROUTES["mpesa.balance"], payload)
+
+    def mpesa_b2c_hakikisha(self, tenant_id: str, phone: str) -> Dict[str, Any]:
+        return self._request("POST", PREDEFINED_ROUTES["mpesa.b2c_hakikisha"], {
+            "tenant_id": tenant_id, "phone": phone,
+        })
+
+    def mpesa_b2b_hakikisha(self, tenant_id: str, identifier_type: str, identifier: str) -> Dict[str, Any]:
+        return self._request("POST", PREDEFINED_ROUTES["mpesa.b2b_hakikisha"], {
+            "tenant_id": tenant_id, "identifier_type": identifier_type, "identifier": identifier,
+        })
 
     # -- Airtel Money rails ------------------------------------------------
     def airtel_stk(self, payload: Dict[str, Any]) -> Dict[str, Any]:

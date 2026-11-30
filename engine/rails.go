@@ -259,6 +259,9 @@ func (e *Engine) InitiateB2B(ctx context.Context, req gateway.B2BRequest) (*gate
 	if req.TenantID == "" || req.RecipientShortCode == "" {
 		return nil, fmt.Errorf("tenant_id and recipient_short_code are required")
 	}
+	if err := req.ValidateRecipientIdentifierType(); err != nil {
+		return nil, err
+	}
 	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
 		return nil, err
 	}
@@ -349,14 +352,15 @@ func (e *Engine) TransactionStatus(ctx context.Context, req gateway.TransactionS
 	if err := e.requireProvider(e.caps.Status); err != nil {
 		return nil, err
 	}
-	if req.TenantID == "" || req.TransactionID == "" {
-		return nil, fmt.Errorf("tenant_id and transaction_id are required")
+	ref := firstNonBlank(req.TransactionID, req.OriginalConversationID)
+	if req.TenantID == "" || ref == "" {
+		return nil, fmt.Errorf("tenant_id and a transaction_id or original_conversation_id are required")
 	}
 	res, err := e.caps.Status.TransactionStatus(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	if err := e.log(ctx, req.TenantID, "mpesa.status.queried", "payment", req.TransactionID, map[string]any{"response_code": res.ResponseCode}); err != nil {
+	if err := e.log(ctx, req.TenantID, "mpesa.status.queried", "payment", ref, map[string]any{"response_code": res.ResponseCode}); err != nil {
 		return nil, err
 	}
 	return res, nil

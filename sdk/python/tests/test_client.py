@@ -54,6 +54,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"passed": True})
         elif p == PREDEFINED_ROUTES["reconcile"]:
             self._send(200, {"matched_count": 1})
+        elif p in ("/v1/mpesa/b2c/hakikisha", "/v1/mpesa/b2b/hakikisha"):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self._send(200, {"path": p, "body": body, "auth": self.headers.get("Authorization")})
         else:
             self._send(201, {"id": "kp_py_1", "status": "pending"})
 
@@ -171,6 +174,7 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
             "ledger.trial_balance", "reconcile.run",
             "mpesa.stk_query", "mpesa.c2b_register", "mpesa.c2b_simulate",
             "mpesa.b2b", "mpesa.reversal", "mpesa.status", "mpesa.balance",
+            "mpesa.b2c_hakikisha", "mpesa.b2b_hakikisha",
             "airtel.stk", "airtel.payout", "airtel.refund", "airtel.status",
             "airtel.balance", "webhooks.mpesa_stk", "webhooks.mpesa_c2b",
             "webhooks.mpesa_b2c", "webhooks.mpesa_reversal", "webhooks.airtel",
@@ -193,7 +197,7 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
         self.assertEqual(normalize_provider("Airtel Money"), "airtel")
 
     def test_http_client(self):
-        c = KenyaPaymentsClient(self.url)
+        c = KenyaPaymentsClient(self.url, api_token="operator")
         self.assertEqual(c.health()["status"], "ok")
         self.assertEqual(c.stk_push({"amount_cents": 1000})["id"], "kp_py_1")
         self.assertEqual(c.create_invoice({"lines": []})["id"], "kp_py_1")
@@ -205,6 +209,16 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
         self.assertEqual(c.card_checkout({"amount_cents": 1000})["id"], "kp_py_1")
         self.assertEqual(c.airtel_stk({"amount_cents": 1000})["id"], "kp_py_1")
         self.assertEqual(c.mpesa_stk_query("gck", "ws_CO_1")["id"], "kp_py_1")
+        self.assertEqual(c.mpesa_b2c_hakikisha("gck", "0712345678"), {
+            "path": "/v1/mpesa/b2c/hakikisha",
+            "body": {"tenant_id": "gck", "phone": "0712345678"},
+            "auth": "Bearer operator",
+        })
+        self.assertEqual(c.mpesa_b2b_hakikisha("gck", "4", "060000"), {
+            "path": "/v1/mpesa/b2b/hakikisha",
+            "body": {"tenant_id": "gck", "identifier_type": "4", "identifier": "060000"},
+            "auth": "Bearer operator",
+        })
         self.assertEqual(c.list_payments("gck")["routes"], [])
         self.assertTrue(c.list_routes("mpse")["routes"] == [])
         self.assertEqual(c.reconcile("gck", "MPESA", [])["matched_count"], 1)

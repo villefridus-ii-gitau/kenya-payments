@@ -30,6 +30,10 @@ For application startup use `kp.NewClientContext(ctx, cfg)`. Use
 `errors.As` with `*kp.OperationPendingError` to retrieve its operation ID.
 Read that ID with `client.GetProviderOperation(ctx, tenantID, id)`.
 
+Call `client.B2CHakikisha(ctx, req)` or `client.B2BHakikisha(ctx, req)` for
+outbound recipient verification. `kp.NewC2BHakikishaHandler` hosts the inbound
+Paybill account lookup. See the [Hakikisha setup guide](mpesa-daraja-and-rails.md#m-pesa-hakikisha).
+
 ## Python
 
 ```bash
@@ -59,6 +63,11 @@ Helpers: `kes_to_cents`, `cents_to_kes`, `calculate_kenya_vat`,
 every predefined route (payments, invoices, payouts, ledger, reconciliation,
 all M-Pesa/Airtel rails and audit).
 
+```python
+customer = client.mpesa_b2c_hakikisha("demo", phone)
+organization = client.mpesa_b2b_hakikisha("demo", "4", paybill)
+```
+
 ## TypeScript
 
 Use Node.js 24 for the example and test suite. The SDK has no npm dependencies.
@@ -83,6 +92,11 @@ await client.stkPush({
 
 Helpers: `kesToCents`, `centsToKes`, `calculateKenyaVat`, `normalizeProvider`,
 `normalizeRouteCategory`. The client covers the same routes as the Python SDK.
+
+```typescript
+const customer = await client.mpesaB2cHakikisha('demo', phone);
+const organization = await client.mpesaB2bHakikisha('demo', '4', paybill);
+```
 
 ## Authentication for non-Go clients
 

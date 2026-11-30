@@ -113,7 +113,8 @@ test('route table mirrors the Go registry', () => {
     'payments.list', 'invoices.manage', 'payouts.b2c', 'payouts.list', 'ledger.journals',
     'ledger.balance', 'ledger.trial_balance', 'reconcile.run', 'mpesa.stk_query',
     'mpesa.c2b_register', 'mpesa.c2b_simulate', 'mpesa.b2b', 'mpesa.reversal',
-    'mpesa.status', 'mpesa.balance', 'airtel.stk', 'airtel.payout', 'airtel.refund',
+    'mpesa.status', 'mpesa.balance', 'mpesa.b2c_hakikisha', 'mpesa.b2b_hakikisha',
+    'airtel.stk', 'airtel.payout', 'airtel.refund',
     'airtel.status', 'airtel.balance', 'webhooks.mpesa_stk', 'webhooks.mpesa_c2b',
     'webhooks.mpesa_b2c', 'webhooks.mpesa_reversal', 'webhooks.airtel', 'webhooks.card',
     'audit.list', 'audit.verify',
@@ -123,7 +124,14 @@ test('route table mirrors the Go registry', () => {
 });
 
 test('KenyaPaymentsClient interacts over HTTP', async () => {
-  const srv = http.createServer((req, res) => {
+  const srv = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && (req.url === '/v1/mpesa/b2c/hakikisha' || req.url === '/v1/mpesa/b2b/hakikisha')) {
+      let payload = '';
+      for await (const chunk of req) payload += chunk;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ path: req.url, body: JSON.parse(payload), auth: req.headers.authorization }));
+      return;
+    }
     if (req.url === '/large') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end('x'.repeat(9 * 1024 * 1024));
@@ -151,7 +159,7 @@ test('KenyaPaymentsClient interacts over HTTP', async () => {
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
   const addr = srv.address();
   if (!addr || typeof addr === 'string') throw new Error('bad addr');
-  const client = new KenyaPaymentsClient(`http://127.0.0.1:${addr.port}`);
+  const client = new KenyaPaymentsClient(`http://127.0.0.1:${addr.port}`, 15000, 'operator');
   try {
     assert.equal((await client.health()).status, 'ok');
     assert.equal((await client.stkPush({ amount_cents: 1000 })).id, 'kp_1');
@@ -161,6 +169,12 @@ test('KenyaPaymentsClient interacts over HTTP', async () => {
     assert.equal((await client.cardCheckout({ amount_cents: 1000 })).id, 'kp_1');
     assert.equal((await client.airtelStk({ amount_cents: 1000 })).id, 'kp_1');
     assert.equal((await client.mpesaStkQuery('gck', 'ws_CO_1')).id, 'kp_1');
+    assert.deepEqual(await client.mpesaB2cHakikisha('gck', '0712345678'), {
+      path: '/v1/mpesa/b2c/hakikisha', body: { tenant_id: 'gck', phone: '0712345678' }, auth: 'Bearer operator',
+    });
+    assert.deepEqual(await client.mpesaB2bHakikisha('gck', '4', '060000'), {
+      path: '/v1/mpesa/b2b/hakikisha', body: { tenant_id: 'gck', identifier_type: '4', identifier: '060000' }, auth: 'Bearer operator',
+    });
     assert.equal((await client.listPayments('gck')).balanced, true);
     assert.ok(Array.isArray(await client.resolveRoutes('mpse')));
     assert.equal((await client.reconcile('gck', 'MPESA', [])).matched_count, undefined);

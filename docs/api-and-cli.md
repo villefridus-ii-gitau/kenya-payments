@@ -10,8 +10,8 @@ reference for the CLI and the HTTP API you get when you call `kp.Mount(...)`.
    the tenant from the caller's identity. `api.WithAuthenticated` and the
    configured bearer token grant operator access across tenants. Unconfigured
    financial routes return `503`. The health and route catalog are public by default.
-   C2B administration, B2B transfers, payouts, and provider status and balance queries
-   require operator access.
+   C2B administration, B2B transfers, payouts, Hakikisha lookups, and provider
+   status and balance queries require operator access.
 2. Send `tenant_id` as a query parameter for financial reads and in the JSON
    body for writes. The payment refund route uses `tenant_id` in the query.
    A mismatch with a tenant-scoped identity returns `403`.
@@ -68,14 +68,23 @@ hub. `verify --base-url` runs read-only HTTP checks. The HTTP endpoint
 | `POST /v1/mpesa/c2b/register` | `C2BRegisterRequest` — register confirmation/validation URLs |
 | `POST /v1/mpesa/c2b/simulate` | `C2BSimulateRequest` — sandbox C2B injection |
 | `POST /v1/mpesa/b2b` | `B2BRequest` returns `202` and `operation_id` on provider acceptance |
+| `POST /v1/mpesa/b2c/hakikisha` | `{tenant_id, phone}` returns the registered name in `display_name` using Safaricom's masking |
+| `POST /v1/mpesa/b2b/hakikisha` | `{tenant_id, identifier_type, identifier}` returns `organization_name`, `organization_short_code`, and optional `charge_profile_id` |
 | `POST /v1/mpesa/reversal` | `ReversalRequest` returns `202` and `pending_reversal_id` on provider acceptance |
 | `GET /v1/provider-operations` | Read an operation using `tenant_id` and `operation_id` |
-| `POST /v1/mpesa/transaction-status` | `TransactionStatusRequest` |
+| `POST /v1/mpesa/transaction-status` | `TransactionStatusRequest` supports `transaction_id` or `original_conversation_id` |
 | `POST /v1/mpesa/account-balance` | `AccountBalanceRequest` |
 | `POST /v1/webhooks/mpesa/c2b` | Daraja C2B confirmation callback |
 | `POST /v1/webhooks/mpesa/b2c` | Daraja B2C result callback |
 | `POST /v1/webhooks/mpesa/b2b` | Daraja B2B result callback |
 | `POST /v1/webhooks/mpesa/reversal` | Daraja reversal result callback |
+
+Outbound Hakikisha requires operator authentication in every mode. Invalid
+phone numbers and identifiers return `422`. Disabled lookups return `503`.
+Upstream failures and unverified results return `502`. Provider timeouts
+return `504`.
+Mount the separate C2B token and lookup handler using the
+[Hakikisha setup guide](mpesa-daraja-and-rails.md#host-c2b-paybill-name-lookup).
 
 ## Airtel Money endpoints
 
