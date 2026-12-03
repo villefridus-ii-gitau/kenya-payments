@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
 )
 
 func (s *Server) authorizeHakikisha(w http.ResponseWriter, r *http.Request) bool {

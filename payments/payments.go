@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/audit"
-	"github.com/mwangigitau/kenya-payments/engine"
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/ledger"
-	"github.com/mwangigitau/kenya-payments/reconcile"
-	"github.com/mwangigitau/kenya-payments/store"
-	"github.com/mwangigitau/kenya-payments/store/nosql"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
+	"github.com/villefridus-ii-gitau/kenya-payments/audit"
+	"github.com/villefridus-ii-gitau/kenya-payments/engine"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/ledger"
+	"github.com/villefridus-ii-gitau/kenya-payments/reconcile"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/store/nosql"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
 )
 
 type Config struct {

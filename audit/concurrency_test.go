@@ -6,9 +6,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/mwangigitau/kenya-payments/audit"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
-	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-payments/audit"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
 )
 
 func TestConcurrentAuditAppendsAcrossSQLConnections(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	kp "github.com/mwangigitau/kenya-payments"
+	kp "github.com/villefridus-ii-gitau/kenya-payments"
 )
 
 // TestPublicPackageAPI proves the module can be consumed from a single import.

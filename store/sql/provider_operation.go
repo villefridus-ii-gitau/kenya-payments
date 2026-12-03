@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
 )
 
 func (s *Store) ReserveProviderOperation(ctx context.Context, op *store.ProviderOperation) error {

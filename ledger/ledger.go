@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
 )
 
 var ErrUnbalancedJournal = errors.New("double-entry violation: total debits must equal total credits and be > 0")

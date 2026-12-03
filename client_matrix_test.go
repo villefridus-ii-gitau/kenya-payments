@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	kp "github.com/mwangigitau/kenya-payments"
+	kp "github.com/villefridus-ii-gitau/kenya-payments"
 )
 
 func zeroArg(t reflect.Type) reflect.Value {

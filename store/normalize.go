@@ -3,7 +3,7 @@ package store
 import (
 	"fmt"
 
-	"github.com/mwangigitau/kenya-payments/normalize"
+	"github.com/villefridus-ii-gitau/kenya-payments/normalize"
 )
 
 // NormalizeProvider maps a provider label (including alternate gateway spellings

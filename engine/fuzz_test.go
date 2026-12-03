@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
 )
 
 func FuzzEngineRequests(f *testing.F) {

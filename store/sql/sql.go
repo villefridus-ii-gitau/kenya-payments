@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
 )
 
 type Dialect string
@@ -126,7 +126,7 @@ func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options)
 		return nil, fmt.Errorf("unsupported dialect %q", dialect)
 	}
 	if !driverRegistered(drv) {
-		return nil, fmt.Errorf("SQL driver %q for dialect %q is not registered: import github.com/mwangigitau/kenya-payments/store/sql/drivers (postgres, mysql, sqlite) or your own database/sql driver before calling sql.Open", drv, dialect)
+		return nil, fmt.Errorf("SQL driver %q for dialect %q is not registered: import github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers (postgres, mysql, sqlite) or your own database/sql driver before calling sql.Open", drv, dialect)
 	}
 	if clean.Dialect == DialectSQLite {
 		dsn, err = sqliteDSN(dsn)

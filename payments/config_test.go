@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/payments"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
-	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
 )
 
 func TestNewRejectsMisconfiguredGateways(t *testing.T) {

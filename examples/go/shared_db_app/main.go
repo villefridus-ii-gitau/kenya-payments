@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 
-	sdk "github.com/mwangigitau/kenya-payments/sdk/go"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
-	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
+	sdk "github.com/villefridus-ii-gitau/kenya-payments/sdk/go"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
 )
 
 func main() {

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/mwangigitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
 )
 
 // B2CHakikisha looks up a recipient's registered M-Pesa name.

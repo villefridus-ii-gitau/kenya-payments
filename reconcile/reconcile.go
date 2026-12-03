@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/audit"
-	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/audit"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
 )
 
 type StatementLine struct {

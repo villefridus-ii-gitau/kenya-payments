@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	sdk "github.com/mwangigitau/kenya-payments/sdk/go"
+	sdk "github.com/villefridus-ii-gitau/kenya-payments/sdk/go"
 )
 
 func main() {

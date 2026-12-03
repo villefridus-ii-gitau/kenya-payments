@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
 )
 
 const (

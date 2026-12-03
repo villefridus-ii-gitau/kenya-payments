@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-payments/payments"
-	"github.com/mwangigitau/kenya-payments/store/nosql"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/store/nosql"
 )
 
 type closeTracker struct {

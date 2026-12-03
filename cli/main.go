@@ -15,13 +15,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/api"
-	"github.com/mwangigitau/kenya-payments/engine"
-	"github.com/mwangigitau/kenya-payments/payments"
-	"github.com/mwangigitau/kenya-payments/routes"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
-	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
-	"github.com/mwangigitau/kenya-payments/verify"
+	"github.com/villefridus-ii-gitau/kenya-payments/api"
+	"github.com/villefridus-ii-gitau/kenya-payments/engine"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/routes"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-payments/verify"
 )
 
 func main() {

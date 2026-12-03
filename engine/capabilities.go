@@ -1,6 +1,6 @@
 package engine
 
-import "github.com/mwangigitau/kenya-payments/gateway"
+import "github.com/villefridus-ii-gitau/kenya-payments/gateway"
 
 // Capabilities holds optional provider interfaces and production settings.
 type Capabilities struct {

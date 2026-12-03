@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/payments"
-	"github.com/mwangigitau/kenya-payments/routes"
-	"github.com/mwangigitau/kenya-payments/store"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/routes"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
 )
 
 type CheckResult struct {

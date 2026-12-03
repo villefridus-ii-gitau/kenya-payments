@@ -4,17 +4,17 @@ package sdk
 import (
 	"net/http"
 
-	"github.com/mwangigitau/kenya-payments/api"
-	"github.com/mwangigitau/kenya-payments/engine"
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/ledger"
-	"github.com/mwangigitau/kenya-payments/money"
-	"github.com/mwangigitau/kenya-payments/payments"
-	"github.com/mwangigitau/kenya-payments/reconcile"
-	"github.com/mwangigitau/kenya-payments/routes"
-	"github.com/mwangigitau/kenya-payments/store"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
-	"github.com/mwangigitau/kenya-payments/verify"
+	"github.com/villefridus-ii-gitau/kenya-payments/api"
+	"github.com/villefridus-ii-gitau/kenya-payments/engine"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/ledger"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/reconcile"
+	"github.com/villefridus-ii-gitau/kenya-payments/routes"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	"github.com/villefridus-ii-gitau/kenya-payments/verify"
 )
 
 type Hub = payments.PaymentHub

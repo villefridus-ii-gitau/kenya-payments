@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/money"
-	"github.com/mwangigitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
 )
 
 type pendingAirtel struct{}

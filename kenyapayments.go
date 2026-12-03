@@ -3,7 +3,7 @@
 // Everything needed for common Kenyan payment flows is available from this one
 // import, without having to know the layout of the internal sub-packages:
 //
-//	import kp "github.com/mwangigitau/kenya-payments"
+//	import kp "github.com/villefridus-ii-gitau/kenya-payments"
 //
 //	client, err := kp.NewMemoryClient()          // zero-config, in-memory
 //	phone, err := kp.NormalizePhone("0712345678")
@@ -24,19 +24,19 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/mwangigitau/kenya-payments/api"
-	"github.com/mwangigitau/kenya-payments/audit"
-	"github.com/mwangigitau/kenya-payments/engine"
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/ledger"
-	"github.com/mwangigitau/kenya-payments/money"
-	"github.com/mwangigitau/kenya-payments/payments"
-	"github.com/mwangigitau/kenya-payments/reconcile"
-	"github.com/mwangigitau/kenya-payments/redaction"
-	"github.com/mwangigitau/kenya-payments/routes"
-	"github.com/mwangigitau/kenya-payments/store"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
-	"github.com/mwangigitau/kenya-payments/verify"
+	"github.com/villefridus-ii-gitau/kenya-payments/api"
+	"github.com/villefridus-ii-gitau/kenya-payments/audit"
+	"github.com/villefridus-ii-gitau/kenya-payments/engine"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/ledger"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/reconcile"
+	"github.com/villefridus-ii-gitau/kenya-payments/redaction"
+	"github.com/villefridus-ii-gitau/kenya-payments/routes"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	"github.com/villefridus-ii-gitau/kenya-payments/verify"
 )
 
 // ---------------------------------------------------------------------------

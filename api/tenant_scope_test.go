@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-payments/api"
-	"github.com/mwangigitau/kenya-payments/payments"
-	"github.com/mwangigitau/kenya-payments/routes"
+	"github.com/villefridus-ii-gitau/kenya-payments/api"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/routes"
 )
 
 func TestTenantScopedReadsRequireTenantAndDoNotLeak(t *testing.T) {

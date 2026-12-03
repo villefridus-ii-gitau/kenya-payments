@@ -15,15 +15,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/engine"
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/money"
-	"github.com/mwangigitau/kenya-payments/payments"
-	"github.com/mwangigitau/kenya-payments/reconcile"
-	"github.com/mwangigitau/kenya-payments/routes"
-	"github.com/mwangigitau/kenya-payments/store"
-	"github.com/mwangigitau/kenya-payments/ui"
-	"github.com/mwangigitau/kenya-payments/verify"
+	"github.com/villefridus-ii-gitau/kenya-payments/engine"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/reconcile"
+	"github.com/villefridus-ii-gitau/kenya-payments/routes"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/ui"
+	"github.com/villefridus-ii-gitau/kenya-payments/verify"
 )
 
 // defaultMaxRequestBodyBytes bounds request bodies (1 MiB). A generous limit

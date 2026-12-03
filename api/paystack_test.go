@@ -15,14 +15,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/api"
-	"github.com/mwangigitau/kenya-payments/engine"
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/payments"
-	"github.com/mwangigitau/kenya-payments/routes"
-	"github.com/mwangigitau/kenya-payments/store"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
-	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-payments/api"
+	"github.com/villefridus-ii-gitau/kenya-payments/engine"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/routes"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
 )
 
 func TestPaystackCheckoutAndSignedSettlement(t *testing.T) {

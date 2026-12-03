@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mwangigitau/kenya-payments/normalize"
+	"github.com/villefridus-ii-gitau/kenya-payments/normalize"
 )
 
 const (

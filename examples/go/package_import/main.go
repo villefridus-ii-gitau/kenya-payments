@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"log"
 
-	kp "github.com/mwangigitau/kenya-payments"
+	kp "github.com/villefridus-ii-gitau/kenya-payments"
 )
 
 func main() {

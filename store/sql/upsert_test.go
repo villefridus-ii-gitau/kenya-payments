@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-payments/store"
-	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
 )
 
 func TestAtomicUpsertStatementForEverySupportedDialect(t *testing.T) {

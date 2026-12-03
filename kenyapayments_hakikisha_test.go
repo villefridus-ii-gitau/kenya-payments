@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	kp "github.com/mwangigitau/kenya-payments"
-	"github.com/mwangigitau/kenya-payments/api"
-	"github.com/mwangigitau/kenya-payments/routes"
+	kp "github.com/villefridus-ii-gitau/kenya-payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/api"
+	"github.com/villefridus-ii-gitau/kenya-payments/routes"
 )
 
 func TestHakikishaThroughPublicClientAndHTTP(t *testing.T) {

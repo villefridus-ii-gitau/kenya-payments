@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/store"
-	"github.com/mwangigitau/kenya-payments/store/nosql"
-	sqlstore "github.com/mwangigitau/kenya-payments/store/sql"
-	_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/store/nosql"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
 )
 
 func runStoreSuite(t *testing.T, st store.Store) {

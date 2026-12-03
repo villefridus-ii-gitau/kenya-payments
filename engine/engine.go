@@ -14,12 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/audit"
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/ledger"
-	"github.com/mwangigitau/kenya-payments/money"
-	"github.com/mwangigitau/kenya-payments/store"
-	"github.com/mwangigitau/kenya-payments/store/nosql"
+	"github.com/villefridus-ii-gitau/kenya-payments/audit"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/ledger"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/store"
+	"github.com/villefridus-ii-gitau/kenya-payments/store/nosql"
 )
 
 type STKPushRequest struct {

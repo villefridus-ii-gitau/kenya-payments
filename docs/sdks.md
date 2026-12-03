@@ -6,7 +6,7 @@ import the module root and call the engine directly through `Client`.
 ## Go (recommended)
 
 ```go
-import kp "github.com/mwangigitau/kenya-payments"
+import kp "github.com/villefridus-ii-gitau/kenya-payments"
 
 client, err := kp.NewClient(kp.Config{
     Dialect: kp.DialectSQLite, DSN: "payments.db", AutoMigrate: true,

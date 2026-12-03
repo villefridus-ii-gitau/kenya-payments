@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
 )
 
 // AirtelTransactionStatus is the normalized result of an Airtel transaction query.

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
 )
 
 // AirtelConfig configures the Airtel Money Kenya Open API adapter.

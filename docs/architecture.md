@@ -18,7 +18,7 @@ The library supports four persistence modes:
 For SQL modes, import the bundled drivers once:
 
 ```go
-import _ "github.com/mwangigitau/kenya-payments/store/sql/drivers"
+import _ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
 ```
 
 The bundled PostgreSQL, MySQL, and SQLite drivers build without CGO. SQL Server

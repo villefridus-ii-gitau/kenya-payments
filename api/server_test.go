@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-payments/api"
-	"github.com/mwangigitau/kenya-payments/gateway"
-	"github.com/mwangigitau/kenya-payments/payments"
+	"github.com/villefridus-ii-gitau/kenya-payments/api"
+	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
+	"github.com/villefridus-ii-gitau/kenya-payments/payments"
 )
 
 func doJSON(t *testing.T, h http.Handler, method, target string, payload any) (int, map[string]any) {

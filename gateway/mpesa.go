@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mwangigitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
 )
 
 // MpesaConfig configures Safaricom Daraja 2.0 API (sandbox or live).

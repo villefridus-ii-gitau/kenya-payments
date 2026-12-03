@@ -11,12 +11,11 @@ Before accepting live traffic, review [Deployment and operations](docs/architect
 ### The shortest possible example
 
 ```bash
-go get github.com/mwangigitau/kenya-payments
+go get github.com/villefridus-ii-gitau/kenya-payments
 ```
 
-The module path matches the `mwangigitau/kenya-payments` repository. Update
-imports from `github.com/kenya-payments/kenya-payments` when upgrading an
-application that used the former path.
+When upgrading an existing application, update its Go imports and
+`go.mod` to the organization module path shown above.
 
 ```go
 package main
@@ -26,7 +25,7 @@ import (
     "fmt"
     "log"
 
-    kp "github.com/mwangigitau/kenya-payments"
+    kp "github.com/villefridus-ii-gitau/kenya-payments"
 )
 
 func main() {
@@ -67,7 +66,7 @@ The module root is the public API. Import it once and use the exported functions
 and the `Client` facade — no need to know the internal package layout:
 
 ```go
-import kp "github.com/mwangigitau/kenya-payments"
+import kp "github.com/villefridus-ii-gitau/kenya-payments"
 
 // Stateless helpers.
 phone, err := kp.NormalizePhone("0712345678") // "254712345678"
@@ -98,7 +97,7 @@ kp.Mount(mux, client.Hub, kp.MountOptions{Prefix: "/api/payments"})
 
 `NewMemoryClient` uses the in-memory adapter; for PostgreSQL/MySQL/SQLite pass
 `kp.Config{Dialect: kp.DialectSQLite, DSN: "payments.db", AutoMigrate: true}` and
-import `_ "github.com/mwangigitau/kenya-payments/store/sql/drivers"`.
+import `_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"`.
 All root types are Go aliases of the internal types, so they interoperate with
 the granular packages (`gateway`, `ledger`, `store`, …) when needed. See
 [`example_test.go`](example_test.go) for runnable examples.
