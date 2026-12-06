@@ -173,13 +173,18 @@ func CanonicalRail(raw string) string {
 	if t == "" {
 		return ""
 	}
+	// B2C/B2B are payout flows with their own endpoints and records, not
+	// collection rails. Mapping "mpesa_b2c" to mpesa_stk (the old prefix
+	// behavior) silently filtered or initiated the wrong product.
+	if strings.Contains(t, "b2c") || strings.Contains(t, "b2b") {
+		return ""
+	}
 	switch {
 	case strings.HasPrefix(t, "airtel"):
 		return "airtel_money"
-	case t == "stk" || strings.HasPrefix(t, "mpesa") || strings.HasPrefix(t, "safaricom"):
-		if strings.Contains(t, "c2b") {
-			return "mpesa_c2b"
-		}
+	case strings.Contains(t, "c2b") && (t == "c2b" || strings.HasPrefix(t, "mpesa") || strings.HasPrefix(t, "safaricom") || strings.HasPrefix(t, "stk")):
+		return "mpesa_c2b"
+	case strings.HasPrefix(t, "mpesa") || strings.HasPrefix(t, "safaricom") || strings.HasPrefix(t, "stk"):
 		return "mpesa_stk"
 	case strings.HasPrefix(t, "card"):
 		return "card"
@@ -188,10 +193,13 @@ func CanonicalRail(raw string) string {
 	case t == "c2b":
 		return "mpesa_c2b"
 	}
-	if c := Closest(t, []string{"mpesastk", "airtelmoney", "card", "bank"}); c != "" {
+	// Small typos resolve like provider names do ("mpsea" -> mpesa_stk,
+	// "airte" -> airtel_money) instead of being rejected.
+	if c := Closest(t, []string{"mpesa", "mpesastk", "mpesac2b", "airtel", "airtelmoney", "card", "bank", "pesalink"}); c != "" {
 		return map[string]string{
-			"mpesastk": "mpesa_stk", "airtelmoney": "airtel_money",
-			"card": "card", "bank": "bank_pesalink",
+			"mpesa": "mpesa_stk", "mpesastk": "mpesa_stk", "mpesac2b": "mpesa_c2b",
+			"airtel": "airtel_money", "airtelmoney": "airtel_money",
+			"card": "card", "bank": "bank_pesalink", "pesalink": "bank_pesalink",
 		}[c]
 	}
 	return ""
@@ -203,7 +211,9 @@ var statusAliases = map[string]string{
 	"succeeded": "succeeded", "success": "succeeded", "successful": "succeeded",
 	"succeess": "succeeded", "succeded": "succeeded", "succes": "succeeded",
 	"completed": "succeeded", "complete": "succeeded", "paid": "succeeded",
-	"failed": "failed", "failure": "failed", "cancelled": "failed",
+	"settled": "succeeded",
+	"failed": "failed", "failure": "failed", "error": "failed", "errored": "failed",
+	"cancelled": "failed",
 	"canceled": "failed", "declined": "failed",
 	"refunded": "refunded", "reversed": "reversed", "reversal": "reversed",
 	"void": "reversed", "voided": "reversed",

@@ -157,6 +157,34 @@ func TestAPIMisuseReturnsClientErrors(t *testing.T) {
 	}
 }
 
+func TestRailAndStatusWhitespaceAndTypos(t *testing.T) {
+	// Whitespace-only behaves like empty (the documented default), not an
+	// "unknown rail" error.
+	if got, err := kp.NormalizeRail("  "); err != nil || got != kp.RailMpesaSTK {
+		t.Fatalf("NormalizeRail(whitespace) = %q, %v", got, err)
+	}
+	if got, err := kp.NormalizeStatus(" "); err != nil || got != "" {
+		t.Fatalf("NormalizeStatus(whitespace) = %q, %v", got, err)
+	}
+	// Misspellings resolve the same way provider names do.
+	for raw, want := range map[string]kp.PaymentRail{
+		"mpsea": kp.RailMpesaSTK, "STKPush": kp.RailMpesaSTK, "airte": kp.RailAirtelMoney,
+	} {
+		if got, err := kp.NormalizeRail(raw); err != nil || got != want {
+			t.Fatalf("NormalizeRail(%q) = %q, %v want %q", raw, got, err, want)
+		}
+	}
+	// Payout rails are not collection rails and must not silently become STK.
+	for _, raw := range []string{"mpesa_b2c", "b2b"} {
+		if _, err := kp.NormalizeRail(raw); err == nil {
+			t.Fatalf("NormalizeRail(%q) must be rejected", raw)
+		}
+	}
+	if got, err := kp.NormalizeStatus("settled"); err != nil || got != kp.StatusSucceeded {
+		t.Fatalf("NormalizeStatus(settled) = %q, %v", got, err)
+	}
+}
+
 func TestNilHubHandlerFailsClosed(t *testing.T) {
 	rec := httptest.NewRecorder()
 	kp.Handler(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))

@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/villefridus-ii-gitau/kenya-payments/normalize"
 )
@@ -27,7 +28,7 @@ func SameProvider(a, b string) bool { return normalize.SameProvider(a, b) }
 // PaymentRail values. Empty input yields the M-Pesa STK default. Unknown values
 // return an error instead of silently using the M-Pesa rail.
 func NormalizeRail(raw string) (PaymentRail, error) {
-	if raw == "" {
+	if strings.TrimSpace(raw) == "" {
 		return RailMpesaSTK, nil
 	}
 	canonical := normalize.CanonicalRail(string(raw))
@@ -42,7 +43,7 @@ func NormalizeRail(raw string) (PaymentRail, error) {
 // NormalizeStatus maps provider status words and small typos to a canonical
 // PaymentStatus. Empty input means "any status" for filters.
 func NormalizeStatus(raw string) (PaymentStatus, error) {
-	if raw == "" {
+	if strings.TrimSpace(raw) == "" {
 		return "", nil
 	}
 	canonical := normalize.CanonicalStatus(string(raw))

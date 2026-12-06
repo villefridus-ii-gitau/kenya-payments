@@ -407,7 +407,7 @@ func (s *Server) handlePaymentsList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if r.URL.Query().Get("rail") == "" {
+	if strings.TrimSpace(r.URL.Query().Get("rail")) == "" {
 		rail = "" // empty query means no rail filter, not the M-Pesa default
 	}
 	list, err := s.Hub.Store.ListPayments(r.Context(), store.Filter{

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/villefridus-ii-gitau/kenya-payments/api"
 	"github.com/villefridus-ii-gitau/kenya-payments/audit"
@@ -510,7 +511,7 @@ func (c *Client) ListPayments(ctx context.Context, f Filter) ([]*PaymentIntent, 
 		return nil, err
 	}
 	railRaw := string(f.Rail)
-	if railRaw != "" {
+	if strings.TrimSpace(railRaw) != "" {
 		if f.Rail, err = NormalizeRail(railRaw); err != nil {
 			return nil, err
 		}
