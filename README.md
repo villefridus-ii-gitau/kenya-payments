@@ -102,6 +102,36 @@ All root types are Go aliases of the internal types, so they interoperate with
 the granular packages (`gateway`, `ledger`, `store`, …) when needed. See
 [`example_test.go`](example_test.go) for runnable examples.
 
+### Misuse hardening
+
+The library is written for callers who will inevitably misuse it, and fails
+closed with a clear error instead of panicking or silently doing the wrong
+thing:
+
+- **Nil and zero values never panic.** Nil contexts are treated as
+  `context.Background()`; nil/zero clients, engines, gateways, stores,
+  servers and registries return errors (`ErrNilClient`,
+  `engine.ErrNotConfigured`, `gateway.ErrGatewayNotConfigured`) instead of
+  dereferencing nil pointers — including in the Daraja token-refresh
+  goroutine.
+- **Names tolerate spelling, values do not.** Provider, rail, status,
+  category, country and KYC-level spellings fold case, separators and small
+  typos (`mpsea`, `M-Pesa`, `STKPush`, `settled`); unknown values are
+  rejected. Money callbacks must carry a present, matching amount, receipt
+  and payer phone; contradictory redeliveries to terminal operations are
+  conflicts, not silent replays.
+- **HTTP is strict.** Unknown or duplicate query parameters and duplicate
+  JSON keys are 400s (with a "did you mean" suggestion), list endpoints are
+  bounded (`?limit=` default 100, max 1000, `?offset=`; responses carry
+  `limit`/`offset`/`count`), and empty collections render `[]` not `null`.
+- **Configuration fails at construction.** Padded/blank credentials and
+  DSNs, non-numeric shortcodes, non-HTTPS callback URLs, base URLs with
+  query strings and unbounded timeouts are rejected by `payments.New`
+  rather than discovered at the provider.
+- **Stores validate identifiers.** Padded, control-character, non-UTF-8 or
+  overlong tenant/record IDs are rejected instead of forming shadow
+  records; empty-tenant lookups cannot leak other tenants' data.
+
 ### Provider, rail and status names
 
 Gateways write different provider labels (`mpesa`, `mpesa_daraja`,

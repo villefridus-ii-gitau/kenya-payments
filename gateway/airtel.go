@@ -24,11 +24,18 @@ type AirtelConfig struct {
 }
 
 type AirtelMoney struct {
-	cfg        AirtelConfig
-	client     *http.Client
-	mu         sync.Mutex
-	cachedTok  string
-	tokExpires time.Time
+	cfg          AirtelConfig
+	client       *http.Client
+	mu           sync.Mutex
+	cachedTok    string
+	tokExpires   time.Time
+	tokenRefresh *airtelTokenRefresh
+}
+
+type airtelTokenRefresh struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 func NewAirtelMoney(cfg AirtelConfig) *AirtelMoney {
@@ -73,9 +80,39 @@ func (a *AirtelMoney) getOAuthToken(ctx context.Context) (string, error) {
 		a.mu.Unlock()
 		return tok, nil
 	}
+	refresh := a.tokenRefresh
+	if refresh == nil {
+		refresh = &airtelTokenRefresh{done: make(chan struct{})}
+		a.tokenRefresh = refresh
+		// Coalesce concurrent cold calls into one token exchange (the
+		// Daraja adapter already does this); a caller can cancel its wait
+		// without canceling the shared fetch.
+		go a.refreshOAuthToken(context.WithoutCancel(ctx), refresh)
+	}
 	a.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-refresh.done:
+		return refresh.token, refresh.err
+	}
+}
+
+func (a *AirtelMoney) refreshOAuthToken(ctx context.Context, refresh *airtelTokenRefresh) {
+	token, ttl, err := a.fetchOAuthToken(ctx)
+	a.mu.Lock()
+	if err == nil {
+		a.cachedTok, a.tokExpires = token, time.Now().Add(ttl)
+	}
+	refresh.token, refresh.err = token, err
+	a.tokenRefresh = nil
+	close(refresh.done)
+	a.mu.Unlock()
+}
+
+func (a *AirtelMoney) fetchOAuthToken(ctx context.Context) (string, time.Duration, error) {
 	if a.cfg.ClientID == "" || a.cfg.ClientSecret == "" {
-		return "", fmt.Errorf("Airtel Money requires Token or ClientID/ClientSecret")
+		return "", 0, fmt.Errorf("Airtel Money requires Token or ClientID/ClientSecret")
 	}
 	endpoint := a.cfg.TokenURL
 	if endpoint == "" {
@@ -87,7 +124,7 @@ func (a *AirtelMoney) getOAuthToken(ctx context.Context) (string, error) {
 	}
 	ref, err := uuid4()
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if err := doJSON(ctx, a.client, "POST", endpoint, nil, map[string]string{
 		"X-Client-ID":     a.cfg.ClientID,
@@ -95,13 +132,13 @@ func (a *AirtelMoney) getOAuthToken(ctx context.Context) (string, error) {
 		"Authorization":   "Basic " + basicAuth(a.cfg.ClientID, a.cfg.ClientSecret),
 		"X-Reference-Id":  ref,
 	}, &out); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if strings.TrimSpace(out.AccessToken) == "" {
-		return "", fmt.Errorf("invalid Airtel OAuth response: missing access_token")
+		return "", 0, fmt.Errorf("invalid Airtel OAuth response: missing access_token")
 	}
 	if out.ExpiresIn < 0 || out.ExpiresIn > math.MaxInt64/int64(time.Second) {
-		return "", fmt.Errorf("invalid Airtel OAuth response: invalid expires_in")
+		return "", 0, fmt.Errorf("invalid Airtel OAuth response: invalid expires_in")
 	}
 	ttl := time.Duration(out.ExpiresIn) * time.Second
 	if ttl <= 60*time.Second {
@@ -109,10 +146,7 @@ func (a *AirtelMoney) getOAuthToken(ctx context.Context) (string, error) {
 	} else {
 		ttl -= 60 * time.Second // renew early
 	}
-	a.mu.Lock()
-	a.cachedTok, a.tokExpires = out.AccessToken, time.Now().Add(ttl)
-	a.mu.Unlock()
-	return out.AccessToken, nil
+	return strings.TrimSpace(out.AccessToken), ttl, nil
 }
 
 // airtelEnvelope captures the success flag Airtel returns on money-moving
