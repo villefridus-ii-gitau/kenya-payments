@@ -12,7 +12,7 @@ func FuzzServeAuth(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, header string) {
 		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-		h := bearerAuth("secret")(next)
+		h := bearerAuth("secret", nil)(next)
 		req := httptest.NewRequest(http.MethodGet, "/health", nil)
 		if header != "" {
 			req.Header.Set("Authorization", header)

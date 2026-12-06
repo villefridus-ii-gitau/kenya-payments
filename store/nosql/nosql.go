@@ -100,6 +100,29 @@ func validRecordIDs(tenantID, id string) bool {
 	return validIDPart(tenantID) && validIDPart(id)
 }
 
+func validatePage(f store.Filter) error {
+	if f.Limit < 0 || f.Offset < 0 {
+		return fmt.Errorf("limit and offset must be non-negative")
+	}
+	return nil
+}
+
+// paginate slices a filtered, sorted result set. The returned slice is
+// never nil when items is non-nil-by-construction (empty slices stay empty
+// slices so JSON renders [] instead of null upstream).
+func paginate[T any](items []*T, f store.Filter) []*T {
+	if f.Offset > 0 {
+		if f.Offset >= len(items) {
+			return items[:0]
+		}
+		items = items[f.Offset:]
+	}
+	if f.Limit > 0 && f.Limit < len(items) {
+		items = items[:f.Limit]
+	}
+	return items
+}
+
 func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ready(); err != nil {
 		return err
@@ -270,6 +293,9 @@ func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.Paym
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "payments")
@@ -294,7 +320,7 @@ func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.Paym
 		out = append(out, &p)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	return out, nil
+	return paginate(out, f), nil
 }
 
 func (s *Store) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
@@ -339,6 +365,9 @@ func (s *Store) ListInvoices(ctx context.Context, f store.Filter) ([]*store.Invo
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "invoices")
@@ -355,7 +384,13 @@ func (s *Store) ListInvoices(ctx context.Context, f store.Filter) ([]*store.Invo
 			out = append(out, &inv)
 		}
 	}
-	return out, nil
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].IssuedAt.Equal(out[j].IssuedAt) {
+			return out[i].IssuedAt.Before(out[j].IssuedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return paginate(out, f), nil
 }
 
 func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
@@ -423,6 +458,9 @@ func (s *Store) ListPayouts(ctx context.Context, f store.Filter) ([]*store.Payou
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "payouts")
@@ -439,7 +477,13 @@ func (s *Store) ListPayouts(ctx context.Context, f store.Filter) ([]*store.Payou
 			out = append(out, &p)
 		}
 	}
-	return out, nil
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return paginate(out, f), nil
 }
 
 func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
@@ -463,6 +507,9 @@ func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.Jour
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "journals")
@@ -482,7 +529,7 @@ func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.Jour
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PostedAt.Before(out[j].PostedAt) })
-	return out, nil
+	return paginate(out, f), nil
 }
 
 func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) (bool, error) {
@@ -549,6 +596,9 @@ func (s *Store) ListReconciliations(ctx context.Context, f store.Filter) ([]*sto
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "reconciliations")
@@ -565,7 +615,13 @@ func (s *Store) ListReconciliations(ctx context.Context, f store.Filter) ([]*sto
 			out = append(out, &r)
 		}
 	}
-	return out, nil
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].GeneratedAt.Equal(out[j].GeneratedAt) {
+			return out[i].GeneratedAt.Before(out[j].GeneratedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return paginate(out, f), nil
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
@@ -589,6 +645,9 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "audit")
@@ -608,7 +667,7 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Sequence < out[j].Sequence })
-	return out, nil
+	return paginate(out, f), nil
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {

@@ -50,7 +50,7 @@ func TestTenantScopedReadsRequireTenantAndDoNotLeak(t *testing.T) {
 	for _, tc := range []struct {
 		method, path, allow string
 	}{
-		{http.MethodPost, routes.PathPayments + "/pay_x?tenant_id=tenant-a", http.MethodGet},
+		{http.MethodPost, routes.PathPayments + "/pay_x?tenant_id=tenant-a", "GET, HEAD"},
 		{http.MethodGet, routes.PathPayments + "/pay_x/refund?tenant_id=tenant-a", http.MethodPost},
 	} {
 		recMethod := httptest.NewRecorder()

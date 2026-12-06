@@ -4,6 +4,7 @@ package routes
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/villefridus-ii-gitau/kenya-payments/normalize"
 )
@@ -155,7 +156,8 @@ func ValidatePrefix(prefix string) error {
 	if p == "" || p == "/" {
 		return nil
 	}
-	if strings.ContainsAny(p, "{}?#") || strings.Contains(p, "://") || strings.Contains(p, "..") {
+	if strings.ContainsAny(p, "{}?#*$\\%") || strings.Contains(p, "://") || strings.Contains(p, "..") ||
+		strings.IndexFunc(p, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
 		return fmt.Errorf("invalid mount prefix %q", prefix)
 	}
 	return nil
@@ -165,10 +167,25 @@ func SuggestClosestPath(target string, candidates []string) string {
 	bestDist := 999
 	best := ""
 	t := strings.ToLower(strings.TrimSpace(target))
+	// The acceptance threshold below is 3 edits: a target longer than any
+	// candidate by more than that can never qualify, and an unbounded
+	// target length would make every 404 a quadratic CPU sink.
+	maxCandidate := 0
+	for _, c := range candidates {
+		if len(c) > maxCandidate {
+			maxCandidate = len(c)
+		}
+	}
+	if len(t) > maxCandidate+3 {
+		return ""
+	}
 	for _, c := range candidates {
 		cl := strings.ToLower(c)
 		if firstSegment(t) != firstSegment(cl) {
 			continue // never suggest a path from an unrelated namespace
+		}
+		if abs(len(t)-len(cl)) >= bestDist {
+			continue // cannot beat the current best; skip the DP entirely
 		}
 		d := levenshtein(t, cl)
 		if d < bestDist {
@@ -190,6 +207,13 @@ func firstSegment(path string) string {
 		return p[:i]
 	}
 	return p
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 func levenshtein(a, b string) int {

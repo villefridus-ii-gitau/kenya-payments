@@ -12,12 +12,15 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-payments/engine"
 	"github.com/villefridus-ii-gitau/kenya-payments/gateway"
 	"github.com/villefridus-ii-gitau/kenya-payments/money"
+	"github.com/villefridus-ii-gitau/kenya-payments/normalize"
 	"github.com/villefridus-ii-gitau/kenya-payments/payments"
 	"github.com/villefridus-ii-gitau/kenya-payments/reconcile"
 	"github.com/villefridus-ii-gitau/kenya-payments/routes"
@@ -79,10 +82,28 @@ func NewServerWithOptions(hub *payments.PaymentHub, opts ServerOptions) *Server 
 	s.registerRoutes()
 	var h http.Handler = s.mux
 	if opts.Middleware != nil {
-		h = opts.Middleware(h)
+		// A middleware returning a nil (or typed-nil) handler must not
+		// turn every request into a nil-handler panic; fall back to the
+		// unfiltered mux.
+		if wrapped := opts.Middleware(h); !isNilHandler(wrapped) {
+			h = wrapped
+		}
 	}
 	s.handler = h
 	return s
+}
+
+func isNilHandler(h any) bool {
+	if h == nil {
+		return true
+	}
+	rv := reflect.ValueOf(h)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 func Mount(mux *http.ServeMux, hub *payments.PaymentHub, opts MountOptions) (srv *Server, err error) {
@@ -116,7 +137,13 @@ func Mount(mux *http.ServeMux, hub *payments.PaymentHub, opts MountOptions) (srv
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s == nil || s.Hub == nil || s.Hub.Store == nil || s.Hub.Engine == nil ||
+	if w == nil || r == nil {
+		return
+	}
+	if r.URL == nil {
+		r.URL = &url.URL{}
+	}
+	if s == nil || s.Hub == nil || isNilHandler(s.Hub.Store) || s.Hub.Engine == nil ||
 		s.Hub.Ledger == nil || s.Hub.Audit == nil || s.Hub.Reconcile == nil {
 		writeError(w, http.StatusServiceUnavailable, "payment server is not configured")
 		return
@@ -125,14 +152,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	s.handler.ServeHTTP(w, r)
+	handler := s.handler
+	if handler == nil {
+		handler = s.mux
+	}
+	if handler == nil {
+		writeError(w, http.StatusServiceUnavailable, "payment server is not configured")
+		return
+	}
+	handler.ServeHTTP(w, r)
 }
 
 // decodeJSON decodes a bounded JSON request body. It writes the error response
 // itself and reports whether decoding succeeded.
 func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "JSON body required")
+		return false
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.opts.MaxRequestBodyBytes)
-	dec := json.NewDecoder(r.Body)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeDecodeError(w, err)
+		return false
+	}
+	// Duplicate object keys (compared case-insensitively, matching Go's
+	// field folding) are ambiguous for financial fields: proxies and the
+	// decoder can disagree on which value won. Reject them outright.
+	if err := rejectDuplicateKeys(raw); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	// Unknown fields are almost always a misspelled field name; accepting them
 	// would turn a payment request into a valid-looking zero-value operation.
 	dec.DisallowUnknownFields()
@@ -151,8 +202,77 @@ func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) boo
 	return true
 }
 
+// rejectDuplicateKeys scans JSON tokens iteratively for duplicate keys
+// within any one object. Syntax errors are ignored here (the strict decode
+// that follows reports them); token count and nesting depth are bounded so
+// a payload of 500k '[' cannot exhaust the stack or loop forever.
+func rejectDuplicateKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	type frame struct {
+		object       bool
+		expectingKey bool
+		keys         map[string]bool
+	}
+	var stack []frame
+	steps := 0
+	valueDone := func() {
+		if len(stack) > 0 && stack[len(stack)-1].object {
+			stack[len(stack)-1].expectingKey = true
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil // the real decode below reports syntax errors
+		}
+		steps++
+		if steps > 1_000_000 {
+			return errors.New("invalid JSON body: too many tokens")
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				if len(stack) > 10000 {
+					return errors.New("invalid JSON body: nesting too deep")
+				}
+				stack = append(stack, frame{object: true, expectingKey: true, keys: map[string]bool{}})
+			case '[':
+				if len(stack) > 10000 {
+					return errors.New("invalid JSON body: nesting too deep")
+				}
+				stack = append(stack, frame{})
+			case '}', ']':
+				if len(stack) == 0 {
+					return nil
+				}
+				stack = stack[:len(stack)-1]
+				valueDone()
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].object && stack[len(stack)-1].expectingKey {
+				top := &stack[len(stack)-1]
+				lower := strings.ToLower(t)
+				if top.keys[lower] {
+					return fmt.Errorf("invalid JSON body: duplicate key %q", t)
+				}
+				top.keys[lower] = true
+				top.expectingKey = false
+			} else {
+				valueDone()
+			}
+		default:
+			valueDone()
+		}
+	}
+}
+
 // readWebhookBody reads a bounded raw webhook body for signature verification.
 func (s *Server) readWebhookBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "request body required")
+		return nil, false
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, s.opts.MaxRequestBodyBytes+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -214,13 +334,101 @@ type principal struct {
 // WithAuthenticated grants access to all tenants. Use it from trusted middleware
 // after authenticating an administrator or a service with equivalent privileges.
 func WithAuthenticated(r *http.Request) *http.Request {
+	if r == nil {
+		return nil
+	}
 	return r.WithContext(context.WithValue(r.Context(), authenticatedKey{}, principal{allTenants: true}))
 }
 
 // WithAuthenticatedTenant grants access only to the authenticated tenant.
 // Middleware must derive the tenant from a trusted identity.
 func WithAuthenticatedTenant(r *http.Request, tenantID string) *http.Request {
+	if r == nil {
+		return nil
+	}
 	return r.WithContext(context.WithValue(r.Context(), authenticatedKey{}, principal{tenantID: strings.TrimSpace(tenantID)}))
+}
+
+// strictQuery validates a request's query parameters against an allowlist:
+// unknown keys (the classic ?statsu= typo that silently drops a filter),
+// duplicate keys, are 400s with the closest known key suggested. Returned
+// values are trimmed.
+func strictQuery(w http.ResponseWriter, r *http.Request, allowed ...string) (url.Values, bool) {
+	raw := r.URL.Query()
+	allowedSet := make(map[string]bool, len(allowed))
+	sorted := make([]string, 0, len(allowed))
+	for _, name := range allowed {
+		if !allowedSet[name] {
+			allowedSet[name] = true
+			sorted = append(sorted, name)
+		}
+	}
+	for key, vals := range raw {
+		if len(vals) > 1 {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("duplicate query parameter %q", key))
+			return nil, false
+		}
+		if !allowedSet[key] {
+			msg := fmt.Sprintf("unknown query parameter %q", key)
+			if suggestion := normalize.Closest(key, sorted); suggestion != "" {
+				msg += fmt.Sprintf(" (did you mean %q?)", suggestion)
+			}
+			writeError(w, http.StatusBadRequest, msg)
+			return nil, false
+		}
+	}
+	trimmed := make(url.Values, len(raw))
+	for key, vals := range raw {
+		trimmed.Set(key, strings.TrimSpace(vals[0]))
+	}
+	return trimmed, true
+}
+
+// List pagination bounds: list endpoints used to dump entire tables.
+const (
+	defaultListLimit = 100
+	maxListLimit     = 1000
+)
+
+// pageParams parses and validates ?limit=&offset= against the list bounds.
+func pageParams(w http.ResponseWriter, q url.Values) (limit, offset int, ok bool) {
+	limit = defaultListLimit
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > maxListLimit {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("limit must be an integer between 1 and %d", maxListLimit))
+			return 0, 0, false
+		}
+		limit = n
+	}
+	if raw := q.Get("offset"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "offset must be a non-negative integer")
+			return 0, 0, false
+		}
+		offset = n
+	}
+	return limit, offset, true
+}
+
+// validCurrencyParam canonicalizes a currency query value: empty means KES,
+// anything else must be a three-letter code, so a typo like USDD is a 400
+// instead of a vacuous balanced trial balance.
+func validCurrencyParam(raw string) (string, bool) {
+	cur := strings.ToUpper(strings.TrimSpace(raw))
+	if cur == "" {
+		return "KES", true
+	}
+	if len(cur) != 3 {
+		return "", false
+	}
+	for _, r := range cur {
+		if r < 'A' || r > 'Z' {
+			return "", false
+		}
+	}
+	return cur, true
 }
 
 func (s *Server) authorizeAPI(w http.ResponseWriter, r *http.Request) bool {
@@ -271,9 +479,18 @@ func (s *Server) authorizeOperator(w http.ResponseWriter, r *http.Request) bool 
 	return true
 }
 
-func (s *Server) requireTenant(w http.ResponseWriter, r *http.Request) (string, bool) {
-	tenantID := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
-	return tenantID, s.authorizeAPI(w, r) && authorizeTenant(w, r, tenantID)
+// requireTenant validates the query string strictly (tenant_id plus any
+// handler-specific parameters), then enforces API + tenant authorization.
+func (s *Server) requireTenant(w http.ResponseWriter, r *http.Request, extraAllowed ...string) (string, url.Values, bool) {
+	q, ok := strictQuery(w, r, append([]string{"tenant_id"}, extraAllowed...)...)
+	if !ok {
+		return "", nil, false
+	}
+	tenantID := q.Get("tenant_id")
+	if !s.authorizeAPI(w, r) || !authorizeTenant(w, r, tenantID) {
+		return "", nil, false
+	}
+	return tenantID, q, true
 }
 
 func (s *Server) decodeTenantJSON(w http.ResponseWriter, r *http.Request, dst any, tenantID *string) bool {
@@ -333,7 +550,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
-	list, err := routes.ResolvePredefined(r.URL.Query().Get("category"))
+	q, ok := strictQuery(w, r, "category")
+	if !ok {
+		return
+	}
+	list, err := routes.ResolvePredefined(q.Get("category"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -393,33 +614,39 @@ func (s *Server) handleCardInit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePaymentsList(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, q, ok := s.requireTenant(w, r, "status", "rail", "limit", "offset")
 	if !ok {
 		return
 	}
-	status, err := store.NormalizeStatus(r.URL.Query().Get("status"))
+	limit, offset, ok := pageParams(w, q)
+	if !ok {
+		return
+	}
+	status, err := store.NormalizeStatus(q.Get("status"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rail, err := store.NormalizeRail(r.URL.Query().Get("rail"))
+	rail, err := store.NormalizeRail(q.Get("rail"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(r.URL.Query().Get("rail")) == "" {
+	if q.Get("rail") == "" {
 		rail = "" // empty query means no rail filter, not the M-Pesa default
 	}
 	list, err := s.Hub.Store.ListPayments(r.Context(), store.Filter{
 		TenantID: tenantID,
 		Status:   status,
 		Rail:     rail,
+		Limit:    limit,
+		Offset:   offset,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"payments": list})
+	writeJSON(w, http.StatusOK, map[string]any{"payments": list, "limit": limit, "offset": offset, "count": len(list)})
 }
 
 func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
@@ -429,11 +656,11 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "payment id required")
 		return
 	}
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, _, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
-	if len(parts) == 1 && r.Method == http.MethodGet {
+	if len(parts) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		pi, err := s.Hub.Store.GetPayment(r.Context(), tenantID, parts[0])
 		if err != nil {
 			writeLookupError(w, err)
@@ -443,7 +670,7 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 1 {
-		w.Header().Set("Allow", http.MethodGet)
+		w.Header().Set("Allow", "GET, HEAD")
 		writeError(w, http.StatusMethodNotAllowed, "GET required")
 		return
 	}
@@ -464,6 +691,10 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "conflicting tenant_id in query and body")
 			return
 		}
+		if strings.TrimSpace(body.Reason) == "" {
+			writeError(w, http.StatusBadRequest, "reason is required for a refund")
+			return
+		}
 		pi, err := s.Hub.Engine.RefundPayment(r.Context(), tenantID, parts[0], body.Reason)
 		if err != nil {
 			writeError(w, http.StatusUnprocessableEntity, err.Error())
@@ -478,16 +709,20 @@ func (s *Server) handlePaymentItem(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		tenantID, ok := s.requireTenant(w, r)
+		tenantID, q, ok := s.requireTenant(w, r, "limit", "offset")
 		if !ok {
 			return
 		}
-		list, err := s.Hub.Store.ListInvoices(r.Context(), store.Filter{TenantID: tenantID})
+		limit, offset, ok := pageParams(w, q)
+		if !ok {
+			return
+		}
+		list, err := s.Hub.Store.ListInvoices(r.Context(), store.Filter{TenantID: tenantID, Limit: limit, Offset: offset})
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"invoices": list})
+		writeJSON(w, http.StatusOK, map[string]any{"invoices": list, "limit": limit, "offset": offset, "count": len(list)})
 	case http.MethodPost:
 		if !s.authorizeAPI(w, r) {
 			return
@@ -509,11 +744,15 @@ func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInvoiceItem(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, _, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
 	id := strings.Trim(strings.TrimPrefix(r.URL.Path, routes.PathInvoices+"/"), "/")
+	if id == "" || strings.Contains(id, "/") {
+		writeError(w, http.StatusBadRequest, "invoice id required")
+		return
+	}
 	inv, err := s.Hub.Store.GetInvoice(r.Context(), tenantID, id)
 	if err != nil {
 		writeLookupError(w, err)
@@ -550,40 +789,57 @@ func (s *Server) handleB2CPayout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePayoutsList(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, q, ok := s.requireTenant(w, r, "limit", "offset")
 	if !ok {
 		return
 	}
-	list, err := s.Hub.Store.ListPayouts(r.Context(), store.Filter{TenantID: tenantID})
+	limit, offset, ok := pageParams(w, q)
+	if !ok {
+		return
+	}
+	list, err := s.Hub.Store.ListPayouts(r.Context(), store.Filter{TenantID: tenantID, Limit: limit, Offset: offset})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"payouts": list})
+	writeJSON(w, http.StatusOK, map[string]any{"payouts": list, "limit": limit, "offset": offset, "count": len(list)})
 }
 
 func (s *Server) handleLedgerJournals(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, q, ok := s.requireTenant(w, r, "ref_id", "limit", "offset")
+	if !ok {
+		return
+	}
+	limit, offset, ok := pageParams(w, q)
 	if !ok {
 		return
 	}
 	list, err := s.Hub.Store.ListJournals(r.Context(), store.Filter{
-		TenantID: tenantID, RefID: r.URL.Query().Get("ref_id"),
+		TenantID: tenantID, RefID: q.Get("ref_id"), Limit: limit, Offset: offset,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"journals": list})
+	writeJSON(w, http.StatusOK, map[string]any{"journals": list, "limit": limit, "offset": offset, "count": len(list)})
 }
 
 func (s *Server) handleLedgerBalance(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, q, ok := s.requireTenant(w, r, "account", "currency")
 	if !ok {
 		return
 	}
-	q := r.URL.Query()
-	ab, err := s.Hub.Ledger.GetAccountBalance(r.Context(), tenantID, q.Get("account"), q.Get("currency"))
+	account := q.Get("account")
+	if account == "" {
+		writeError(w, http.StatusBadRequest, "account is required")
+		return
+	}
+	currency, currencyOK := validCurrencyParam(q.Get("currency"))
+	if !currencyOK {
+		writeError(w, http.StatusBadRequest, "currency must be a three-letter code such as KES")
+		return
+	}
+	ab, err := s.Hub.Ledger.GetAccountBalance(r.Context(), tenantID, account, currency)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -596,12 +852,16 @@ func (s *Server) handleLedgerBalance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLedgerTrialBalance(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, q, ok := s.requireTenant(w, r, "currency")
 	if !ok {
 		return
 	}
-	q := r.URL.Query()
-	tb, err := s.Hub.Ledger.GetTrialBalance(r.Context(), tenantID, q.Get("currency"))
+	currency, currencyOK := validCurrencyParam(q.Get("currency"))
+	if !currencyOK {
+		writeError(w, http.StatusBadRequest, "currency must be a three-letter code such as KES")
+		return
+	}
+	tb, err := s.Hub.Ledger.GetTrialBalance(r.Context(), tenantID, currency)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -696,20 +956,24 @@ func (s *Server) handleCardWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, q, ok := s.requireTenant(w, r, "limit", "offset")
 	if !ok {
 		return
 	}
-	list, err := s.Hub.Audit.List(r.Context(), store.Filter{TenantID: tenantID})
+	limit, offset, ok := pageParams(w, q)
+	if !ok {
+		return
+	}
+	list, err := s.Hub.Audit.List(r.Context(), store.Filter{TenantID: tenantID, Limit: limit, Offset: offset})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": list})
+	writeJSON(w, http.StatusOK, map[string]any{"entries": list, "limit": limit, "offset": offset, "count": len(list)})
 }
 
 func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, _, ok := s.requireTenant(w, r)
 	if !ok {
 		return
 	}
@@ -752,7 +1016,12 @@ func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
-func (s *Server) handleUI(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	w.WriteHeader(http.StatusOK)

@@ -154,6 +154,10 @@ func (s *Server) handleMpesaB2B(w http.ResponseWriter, r *http.Request) {
 		writeOperationError(w, err)
 		return
 	}
+	if res == nil {
+		writeError(w, http.StatusInternalServerError, "")
+		return
+	}
 	if res.Status == string(store.StatusPending) {
 		writeJSON(w, http.StatusAccepted, res)
 		return
@@ -178,6 +182,10 @@ func (s *Server) handleMpesaReversal(w http.ResponseWriter, r *http.Request) {
 		writeOperationError(w, err)
 		return
 	}
+	if res == nil {
+		writeError(w, http.StatusInternalServerError, "")
+		return
+	}
 	if res.PendingReversalID != "" {
 		writeJSON(w, http.StatusAccepted, res)
 		return
@@ -186,11 +194,11 @@ func (s *Server) handleMpesaReversal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProviderOperation(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenant(w, r)
+	tenantID, q, ok := s.requireTenant(w, r, "operation_id")
 	if !ok {
 		return
 	}
-	id := r.URL.Query().Get("operation_id")
+	id := q.Get("operation_id")
 	if strings.TrimSpace(id) == "" {
 		writeError(w, http.StatusBadRequest, "operation_id is required")
 		return
@@ -202,6 +210,10 @@ func (s *Server) handleProviderOperation(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		writeLookupError(w, err)
+		return
+	}
+	if op == nil {
+		writeError(w, http.StatusInternalServerError, "")
 		return
 	}
 	value := *op
@@ -316,6 +328,10 @@ func (s *Server) handleAirtelRefund(w http.ResponseWriter, r *http.Request) {
 		writeOperationError(w, err)
 		return
 	}
+	if pi == nil {
+		writeError(w, http.StatusInternalServerError, "")
+		return
+	}
 	if pi.PendingReversalID != "" {
 		writeJSON(w, http.StatusAccepted, pi)
 		return
@@ -423,7 +439,10 @@ func (s *Server) handleAirtelWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sig := firstHeader(r, "X-Airtel-Signature", "X-Webhook-Signature", "X-KP-Webhook-Signature")
-	if !gateway.VerifyAirtelWebhookSignature(s.Hub.AirtelWebhookSecret, raw, sig) {
+	if s.Hub.AirtelWebhookSecret == "" && s.Hub.AllowUnauthenticatedWebhooks {
+		// Explicit local-development opt-out, mirroring authorizedMpesa:
+		// unsigned Airtel callbacks are accepted only in this mode.
+	} else if !gateway.VerifyAirtelWebhookSignature(s.Hub.AirtelWebhookSecret, raw, sig) {
 		writeError(w, http.StatusUnauthorized, "invalid webhook HMAC signature")
 		return
 	}

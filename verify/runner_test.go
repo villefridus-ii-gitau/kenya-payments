@@ -26,3 +26,27 @@ func TestReportAndRunnerGuards(t *testing.T) {
 		t.Fatalf("expected failed report against 404 stub, got %+v err=%v", failRep, err)
 	}
 }
+
+func TestVerifyNilSafety(t *testing.T) {
+	var r *Runner
+	if _, err := r.RunAll(context.Background()); err == nil {
+		t.Fatal("nil runner must error")
+	}
+	if _, err := r.RunAll(nil); err == nil {
+		t.Fatal("nil runner with nil ctx must error, not panic")
+	}
+	var rep *VerificationReport
+	if rep.FormatText() == "" {
+		t.Fatal("nil report FormatText must return text")
+	}
+	if _, err := RunMock(context.Background(), "t", nil, nil); err == nil {
+		t.Fatal("RunMock with nil handler must error")
+	}
+	if _, err := RunMock(nil, "t", nil, nil); err == nil {
+		t.Fatal("RunMock nil ctx + nil handler must error, not panic")
+	}
+	runner := NewRunner(Options{TenantID: "  "})
+	if runner.opts.TenantID != "verify-pay" {
+		t.Fatalf("whitespace tenant = %q, want default", runner.opts.TenantID)
+	}
+}

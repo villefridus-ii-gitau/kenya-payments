@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -41,6 +42,9 @@ type VerificationReport struct {
 }
 
 func (r *VerificationReport) FormatText() string {
+	if r == nil {
+		return "=== Kenya Payments Verification [FAIL] (no report) ===\n"
+	}
 	var sb strings.Builder
 	status := "PASS"
 	if !r.Passed {
@@ -83,12 +87,32 @@ type Runner struct {
 	opts Options
 }
 
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func NewRunner(opts Options) *Runner {
 	opts.BaseURL = strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if isNilValue(opts.Handler) {
+		opts.Handler = nil
+	}
+	if isNilValue(opts.Hub) {
+		opts.Hub = nil
+	}
+	opts.TenantID = strings.TrimSpace(opts.TenantID)
 	if opts.TenantID == "" {
 		opts.TenantID = "verify-pay"
 	}
-	if opts.HTTPClient == nil {
+	if isNilValue(opts.HTTPClient) {
 		opts.HTTPClient = &http.Client{
 			Timeout:       15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -100,6 +124,12 @@ func NewRunner(opts Options) *Runner {
 // RunMock exercises HTTP and financial flows with an isolated in-memory hub.
 // inspectedHub, if given, is used only for SQL table discovery.
 func RunMock(ctx context.Context, tenantID string, inspectedHub *payments.PaymentHub, handler func(*payments.PaymentHub) http.Handler) (*VerificationReport, error) {
+	if handler == nil {
+		return nil, fmt.Errorf("verify.RunMock requires a handler factory")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hub, err := payments.New(payments.Config{AllowUnauthenticatedMutations: true, AllowUnauthenticatedWebhooks: true})
 	if err != nil {
 		return nil, err
@@ -112,6 +142,12 @@ func RunMock(ctx context.Context, tenantID string, inspectedHub *payments.Paymen
 }
 
 func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
+	if r == nil {
+		return nil, fmt.Errorf("verify.Runner is not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	baseURL := r.opts.BaseURL
 	if baseURL == "" && r.opts.Handler == nil {
 		return nil, fmt.Errorf("verify.Runner requires BaseURL or Handler")
@@ -119,7 +155,7 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 
 	rep := &VerificationReport{TenantID: r.opts.TenantID, Passed: true}
 	var discoveryErr error
-	if r.opts.Hub != nil && r.opts.Hub.Store != nil {
+	if r.opts.Hub != nil && !isNilValue(r.opts.Hub.Store) {
 		rep.StoreInfo = r.opts.Hub.Store.DriverInfo()
 		if sqlSt, ok := extractSQLStore(r.opts.Hub.Store); ok {
 			tables, err := sqlSt.DiscoverTables(ctx)

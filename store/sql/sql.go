@@ -86,6 +86,27 @@ func validRecordIDs(tenantID, id string) bool {
 	return validIDPart(tenantID) && validIDPart(id)
 }
 
+func validatePage(f store.Filter) error {
+	if f.Limit < 0 || f.Offset < 0 {
+		return fmt.Errorf("limit and offset must be non-negative")
+	}
+	return nil
+}
+
+// paginate slices a filtered, sorted result set (see the nosql store).
+func paginate[T any](items []*T, f store.Filter) []*T {
+	if f.Offset > 0 {
+		if f.Offset >= len(items) {
+			return items[:0]
+		}
+		items = items[f.Offset:]
+	}
+	if f.Limit > 0 && f.Limit < len(items) {
+		items = items[:f.Limit]
+	}
+	return items
+}
+
 // indexKey builds a collision-free composite key for the secondary indexes.
 func indexKey(parts ...string) string {
 	return strings.Join(parts, "\x00")
@@ -661,6 +682,9 @@ func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.Paym
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	records, err := listRecords(ctx, s, "payments", f.TenantID, func(record *store.PaymentIntent) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID) && (f.Status == "" || record.Status == f.Status) && (f.Rail == "" || record.Rail == f.Rail)
 	})
@@ -668,7 +692,7 @@ func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.Paym
 		return nil, err
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].CreatedAt.Before(records[j].CreatedAt) })
-	return records, nil
+	return paginate(records, f), nil
 }
 
 func (s *Store) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
@@ -712,9 +736,22 @@ func (s *Store) ListInvoices(ctx context.Context, f store.Filter) ([]*store.Invo
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
-	return listRecords(ctx, s, "invoices", f.TenantID, func(record *store.Invoice) bool {
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
+	records, err := listRecords(ctx, s, "invoices", f.TenantID, func(record *store.Invoice) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID)
 	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(records, func(i, j int) bool {
+		if !records[i].IssuedAt.Equal(records[j].IssuedAt) {
+			return records[i].IssuedAt.Before(records[j].IssuedAt)
+		}
+		return records[i].ID < records[j].ID
+	})
+	return paginate(records, f), nil
 }
 
 func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
@@ -799,9 +836,22 @@ func (s *Store) ListPayouts(ctx context.Context, f store.Filter) ([]*store.Payou
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
-	return listRecords(ctx, s, "payouts", f.TenantID, func(record *store.Payout) bool {
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
+	records, err := listRecords(ctx, s, "payouts", f.TenantID, func(record *store.Payout) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID)
 	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(records, func(i, j int) bool {
+		if !records[i].CreatedAt.Equal(records[j].CreatedAt) {
+			return records[i].CreatedAt.Before(records[j].CreatedAt)
+		}
+		return records[i].ID < records[j].ID
+	})
+	return paginate(records, f), nil
 }
 
 func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
@@ -834,6 +884,9 @@ func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.Jour
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	records, err := listRecords(ctx, s, "journal_entries", f.TenantID, func(record *store.JournalEntry) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID) && (f.RefID == "" || record.ReferenceID == f.RefID)
 	})
@@ -841,7 +894,7 @@ func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.Jour
 		return nil, err
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].PostedAt.Before(records[j].PostedAt) })
-	return records, nil
+	return paginate(records, f), nil
 }
 
 func (s *Store) GetJournalByReference(ctx context.Context, tenantID, referenceType, referenceID string) (*store.JournalEntry, error) {
@@ -919,9 +972,22 @@ func (s *Store) ListReconciliations(ctx context.Context, f store.Filter) ([]*sto
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
-	return listRecords(ctx, s, "reconciliations", f.TenantID, func(record *store.ReconciliationReport) bool {
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
+	records, err := listRecords(ctx, s, "reconciliations", f.TenantID, func(record *store.ReconciliationReport) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID)
 	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(records, func(i, j int) bool {
+		if !records[i].GeneratedAt.Equal(records[j].GeneratedAt) {
+			return records[i].GeneratedAt.Before(records[j].GeneratedAt)
+		}
+		return records[i].ID < records[j].ID
+	})
+	return paginate(records, f), nil
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
@@ -950,6 +1016,9 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	if err := validatePage(f); err != nil {
+		return nil, err
+	}
 	tbl := s.table("audit_log")
 	var rows *stdsql.Rows
 	var err error
@@ -962,7 +1031,7 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*store.AuditEntry
+	out := make([]*store.AuditEntry, 0)
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
@@ -978,7 +1047,10 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 			out = append(out, &a)
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return paginate(out, f), nil
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {

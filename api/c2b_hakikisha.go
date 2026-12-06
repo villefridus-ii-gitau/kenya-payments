@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -68,9 +69,29 @@ func NewC2BHakikishaHandler(cfg C2BHakikishaConfig) (http.Handler, error) {
 	mux.HandleFunc("POST "+C2BHakikishaTokenPath, h.serveToken)
 	mux.HandleFunc("POST "+C2BHakikishaLookupPath, h.serveLookup)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if w == nil || r == nil {
+			return
+		}
+		if r.URL == nil {
+			r.URL = &url.URL{}
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Pragma", "no-cache")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		// Method mismatches get the endpoint's JSON error shape, not
+		// ServeMux's plaintext 405.
+		if r.Method != http.MethodPost {
+			switch r.URL.Path {
+			case C2BHakikishaTokenPath:
+				w.Header().Set("Allow", http.MethodPost)
+				writeHakikishaAuthError(w, http.StatusMethodNotAllowed, "POST required")
+				return
+			case C2BHakikishaLookupPath:
+				w.Header().Set("Allow", http.MethodPost)
+				writeHakikishaLookupError(w, http.StatusMethodNotAllowed, "", "POST required")
+				return
+			}
+		}
 		mux.ServeHTTP(w, r)
 	}), nil
 }
@@ -182,6 +203,10 @@ func (h *c2bHakikisha) serveLookup(w http.ResponseWriter, r *http.Request) {
 		writeHakikishaLookupError(w, http.StatusUnsupportedMediaType, "", "application/json is required")
 		return
 	}
+	if r.Body == nil {
+		writeHakikishaLookupError(w, http.StatusBadRequest, "", "Invalid request body")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, c2bHakikishaBodyLimit)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -194,15 +219,22 @@ func (h *c2bHakikisha) serveLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req hakikishaLookup
-	if !utf8.Valid(raw) || json.Unmarshal(raw, &req) != nil {
+	strict := json.NewDecoder(bytes.NewReader(raw))
+	strict.DisallowUnknownFields()
+	if !utf8.Valid(raw) || rejectDuplicateKeys(raw) != nil || strict.Decode(&req) != nil || strict.Decode(&struct{}{}) != io.EOF {
 		writeHakikishaLookupError(w, http.StatusBadRequest, "", "Invalid JSON")
 		return
 	}
+	req.RequestID = strings.TrimSpace(req.RequestID)
+	req.Timestamp = strings.TrimSpace(req.Timestamp)
+	req.AccountNumber = strings.TrimSpace(req.AccountNumber)
+	req.ShortCode = strings.TrimSpace(req.ShortCode)
 	if !validHakikishaText(req.RequestID, 128) {
 		writeHakikishaLookupError(w, http.StatusUnprocessableEntity, "", "Missing or invalid requestId")
 		return
 	}
-	if !validHakikishaText(req.Timestamp, 64) || !validHakikishaText(req.AccountNumber, 256) || req.ShortCode == "" {
+	if !validHakikishaText(req.Timestamp, 64) || strings.Trim(req.Timestamp, "0123456789") != "" ||
+		!validHakikishaText(req.AccountNumber, 256) || req.ShortCode == "" {
 		writeHakikishaLookupError(w, http.StatusUnprocessableEntity, req.RequestID, "Missing or invalid required fields")
 		return
 	}

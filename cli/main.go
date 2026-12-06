@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,7 +31,10 @@ func main() {
 		printUsage()
 		exitWith(1)
 	}
-	switch os.Args[1] {
+	switch strings.ToLower(os.Args[1]) {
+	case "-h", "--help", "help":
+		printUsage()
+		return
 	case "routes":
 		fs := flag.NewFlagSet("routes", flag.ExitOnError)
 		cat := fs.String("category", "all", "Route category")
@@ -133,6 +137,9 @@ func main() {
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		addr := fs.String("addr", "127.0.0.1:8093", "HTTP listen address")
 		authToken := fs.String("auth-token", "", "Require a bearer token (defaults to KP_API_AUTH_TOKEN)")
+		mpesaSecret := fs.String("mpesa-webhook-secret", "", "M-Pesa webhook secret (defaults to KP_MPESA_WEBHOOK_SECRET)")
+		airtelSecret := fs.String("airtel-webhook-secret", "", "Airtel webhook secret (defaults to KP_AIRTEL_WEBHOOK_SECRET)")
+		cardSecret := fs.String("card-webhook-secret", "", "Card webhook secret (defaults to KP_CARD_WEBHOOK_SECRET)")
 		tlsCert := fs.String("tls-cert", "", "TLS certificate file")
 		tlsKey := fs.String("tls-key", "", "TLS private key file")
 		dialect := fs.String("db-dialect", "sqlite", "DB dialect")
@@ -143,6 +150,19 @@ func main() {
 		if *authToken == "" {
 			*authToken = os.Getenv("KP_API_AUTH_TOKEN")
 		}
+		*authToken = strings.TrimSpace(*authToken)
+		if *mpesaSecret == "" {
+			*mpesaSecret = os.Getenv("KP_MPESA_WEBHOOK_SECRET")
+		}
+		if *airtelSecret == "" {
+			*airtelSecret = os.Getenv("KP_AIRTEL_WEBHOOK_SECRET")
+		}
+		if *cardSecret == "" {
+			*cardSecret = os.Getenv("KP_CARD_WEBHOOK_SECRET")
+		}
+		*mpesaSecret = strings.TrimSpace(*mpesaSecret)
+		*airtelSecret = strings.TrimSpace(*airtelSecret)
+		*cardSecret = strings.TrimSpace(*cardSecret)
 		if *dsn == "" {
 			*dsn = os.Getenv("KP_DB_DSN")
 		}
@@ -150,9 +170,29 @@ func main() {
 		must(err)
 		defer listener.Close()
 		h := openHub(*dialect, *dsn, *prefix, *schema)
+		h.MpesaWebhookSecret = *mpesaSecret
+		h.AirtelWebhookSecret = *airtelSecret
+		h.CardSecret = *cardSecret
 		opts := api.ServerOptions{}
 		if *authToken != "" {
-			opts.Middleware = bearerAuth(*authToken)
+			// Provider webhooks carry their own HMAC/shared-secret
+			// authentication, never the operator bearer token: exempt a
+			// webhook path when its secret is configured (the handlers
+			// then fail closed on bad signatures), instead of 401ing
+			// every legitimate provider callback.
+			webhookOpen := func(r *http.Request) bool {
+				switch {
+				case strings.HasPrefix(r.URL.Path, "/v1/webhooks/mpesa"):
+					return *mpesaSecret != ""
+				case strings.HasPrefix(r.URL.Path, "/v1/webhooks/airtel"):
+					return *airtelSecret != ""
+				case strings.HasPrefix(r.URL.Path, "/v1/webhooks/card"):
+					return *cardSecret != ""
+				default:
+					return false
+				}
+			}
+			opts.Middleware = bearerAuth(*authToken, webhookOpen)
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -165,6 +205,7 @@ func main() {
 }
 
 func openListener(addr, token, certFile, keyFile string) (net.Listener, error) {
+	token = strings.TrimSpace(token)
 	if (certFile == "") != (keyFile == "") {
 		return nil, fmt.Errorf("--tls-cert and --tls-key must be supplied together")
 	}
@@ -228,11 +269,17 @@ func parseFlags(fs *flag.FlagSet, args []string) {
 }
 
 // bearerAuth protects all development server routes when a token is configured.
-func bearerAuth(token string) func(http.Handler) http.Handler {
+// webhookOpen, when provided, exempts provider webhook paths whose own
+// secret is configured (those handlers authenticate signatures themselves).
+func bearerAuth(token string, webhookOpen func(*http.Request) bool) func(http.Handler) http.Handler {
 	wantBearer := []byte("Bearer " + token)
 	wantToken := []byte(token)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if webhookOpen != nil && r.URL != nil && webhookOpen(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			providedBearer := []byte(r.Header.Get("Authorization"))
 			providedToken := []byte(r.Header.Get("X-Auth-Token"))
 			if subtle.ConstantTimeCompare(providedBearer, wantBearer) == 1 ||
@@ -241,7 +288,9 @@ func bearerAuth(token string) func(http.Handler) http.Handler {
 				return
 			}
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("{\"error\":\"unauthorized\"}\n"))
 		})
 	}
 }
@@ -269,6 +318,8 @@ func openHub(dialect, dsn, prefix, schema string) *payments.PaymentHub {
 }
 
 func openHubWithMigration(dialect, dsn, prefix, schema string, migrate bool) *payments.PaymentHub {
+	dialect = strings.ToLower(strings.TrimSpace(dialect))
+	dsn = strings.TrimSpace(dsn)
 	cfg := payments.Config{
 		TablePrefix: prefix, SchemaName: schema, AutoMigrate: migrate,
 		// The CLI is a loopback development tool; its serve command binds to

@@ -177,11 +177,16 @@ type AuditEntry struct {
 	RedactedDetails map[string]any `json:"redacted_details,omitempty"`
 }
 
-// Filter narrows list queries.
+// Filter narrows list queries. Limit/Offset paginate results after
+// filtering and sorting: Limit <= 0 means no limit (the HTTP API applies
+// its own bounded defaults), Offset <= 0 means no offset. Negative values
+// are rejected by list implementations.
 type Filter struct {
 	TenantID string
 	Status   PaymentStatus
 	Rail     PaymentRail
 	RefID    string
 	Account  string
+	Limit    int
+	Offset   int
 }

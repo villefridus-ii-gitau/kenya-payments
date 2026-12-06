@@ -126,11 +126,30 @@ func TestCLIRandomizedArgumentPermutations(t *testing.T) {
 	}
 }
 
+func TestBearerAuthWebhookExemptionAndJSON401(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := bearerAuth("s3cret", func(r *http.Request) bool {
+		return strings.HasPrefix(r.URL.Path, "/v1/webhooks/mpesa")
+	})(next)
+	// Webhook path with configured secret: no bearer needed.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/webhooks/mpesa/stk", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("webhook exemption = %d, want 200", rec.Code)
+	}
+	// Financial path without token: JSON 401, never plaintext.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/payments", nil))
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"error":"unauthorized"`) {
+		t.Fatalf("financial 401 = %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestServeAuthTokenMiddleware(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	h := bearerAuth("s3cret")(next)
+	h := bearerAuth("s3cret", nil)(next)
 	for _, tc := range []struct {
 		name, header, value string
 		want                int
