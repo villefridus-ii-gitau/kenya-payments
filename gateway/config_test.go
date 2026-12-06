@@ -45,3 +45,43 @@ func TestDarajaOAuthHonorsExpiresIn(t *testing.T) {
 		t.Fatalf("expires_in=180 should renew after ~120s, got %v", remaining)
 	}
 }
+
+func TestConfigValidationRejectsPaddedAndMalformedFields(t *testing.T) {
+	valid := MpesaConfig{BaseURL: "https://api.example.com", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174379"}
+	bads := []MpesaConfig{
+		{BaseURL: "https://api.example.com ", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174379"},
+		{BaseURL: "https://api.example.com?x=1", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174379"},
+		{BaseURL: "https://api.example.com", ConsumerKey: " k", ConsumerSecret: "s", ShortCode: "174379"},
+		{BaseURL: "https://api.example.com", ConsumerKey: "k", ConsumerSecret: " ", ShortCode: "174379"},
+		{BaseURL: "https://api.example.com", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "ABC123"},
+		{BaseURL: "https://api.example.com", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174 379"},
+		{BaseURL: "https://api.example.com", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174379", CallbackURL: "http://evil.example.com/cb"},
+		{BaseURL: "https://api.example.com", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174379", Timeout: time.Hour},
+	}
+	for i, bad := range bads {
+		if err := bad.Validate(); err == nil {
+			t.Errorf("bad M-Pesa config %d (%+v) must be rejected", i, bad)
+		}
+	}
+	if err := valid.Validate(); err != nil {
+		t.Errorf("valid config rejected: %v", err)
+	}
+	// Loopback HTTP is allowed for local development, including localhost.
+	local := valid
+	local.BaseURL = "http://localhost:8080"
+	if err := local.Validate(); err != nil {
+		t.Errorf("localhost base URL rejected: %v", err)
+	}
+	if err := (AirtelConfig{BaseURL: "https://api.example.com", Token: " "}).Validate(); err == nil {
+		t.Error("whitespace Airtel token must not bypass client credentials")
+	}
+	if err := (AirtelConfig{BaseURL: "https://api.example.com", Token: "tok"}).Validate(); err != nil {
+		t.Errorf("valid Airtel config rejected: %v", err)
+	}
+	if err := (CardConfig{Endpoint: "https://gw.example.com/pay", SecretKey: " "}).Validate(); err == nil {
+		t.Error("blank card secret must be rejected")
+	}
+	if err := (CardConfig{Paystack: true, SecretKey: "sk_live_x", PaystackWebhookKeys: map[string]string{"whk_": "whsec_"}}).Validate(); err == nil {
+		t.Error("empty Paystack webhook key material must be rejected")
+	}
+}

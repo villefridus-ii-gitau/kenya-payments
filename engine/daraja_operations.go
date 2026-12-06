@@ -182,6 +182,16 @@ func resolveProviderOperation(ctx context.Context, ops store.ProviderOperationSt
 
 func (e *Engine) finalizeProviderOperation(ctx context.Context, ops store.ProviderOperationStore, op *store.ProviderOperation, result *gateway.ResultCallback) (bool, error) {
 	if op.Status == store.StatusSucceeded || op.Status == store.StatusFailed {
+		// A terminal operation replaying the same outcome is a replay; a
+		// contradictory redelivery (success after failure or vice versa,
+		// or a different transaction ID) is a conflict, not a silent
+		// replay - mirroring ConfirmAirtelRefund.
+		if result.Succeeded() != (op.Status == store.StatusSucceeded) {
+			return false, ErrIdempotencyConflict
+		}
+		if result.TransactionID != "" && op.TransactionID != "" && result.TransactionID != op.TransactionID {
+			return false, ErrIdempotencyConflict
+		}
 		return true, nil
 	}
 	code := strconv.FormatInt(result.ResultCode, 10)

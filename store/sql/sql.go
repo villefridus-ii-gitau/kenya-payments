@@ -191,6 +191,10 @@ func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options)
 	default:
 		return nil, fmt.Errorf("unsupported dialect %q", dialect)
 	}
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" {
+		return nil, fmt.Errorf("DSN is required")
+	}
 	if !driverRegistered(drv) {
 		return nil, fmt.Errorf("SQL driver %q for dialect %q is not registered: import github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers (postgres, mysql, sqlite) or your own database/sql driver before calling sql.Open", drv, dialect)
 	}

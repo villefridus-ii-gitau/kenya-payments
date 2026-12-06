@@ -194,6 +194,16 @@ func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
 	if cfg.Production && cfg.Airtel != nil && strings.TrimSpace(cfg.AirtelWebhookSecret) == "" && strings.TrimSpace(cfg.Airtel.WebhookSecret) == "" {
 		return nil, fmt.Errorf("production Airtel requires a webhook secret")
 	}
+	// A whitespace-only DSN is a typo, not "use the default": left alone it
+	// silently created a database file literally named "  " for SQLite.
+	if cfg.DSN != "" && strings.TrimSpace(cfg.DSN) == "" {
+		return nil, fmt.Errorf("DSN must not be blank")
+	}
+	if cfg.AuditDBDSN != "" && strings.TrimSpace(cfg.AuditDBDSN) == "" {
+		return nil, fmt.Errorf("AuditDBDSN must not be blank")
+	}
+	cfg.DSN = strings.TrimSpace(cfg.DSN)
+	cfg.AuditDBDSN = strings.TrimSpace(cfg.AuditDBDSN)
 	st := cfg.Store
 	if isNil(st) {
 		st = nil

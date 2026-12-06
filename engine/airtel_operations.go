@@ -156,7 +156,7 @@ func (e *Engine) ConfirmAirtelPayout(ctx context.Context, tenantID, payoutID str
 			return nil, false, err
 		}
 		if payout.Status == store.StatusSucceeded || payout.Status == store.StatusFailed {
-			if payout.Status != result.Status || result.Status == store.StatusSucceeded && payout.ExternalRef != result.TransactionID {
+			if payout.Status != result.Status || result.Status == store.StatusSucceeded && payout.ExternalRef != "" && payout.ExternalRef != result.TransactionID {
 				return nil, false, ErrIdempotencyConflict
 			}
 			return payout, true, nil
@@ -177,6 +177,15 @@ func (e *Engine) ConfirmAirtelPayout(ctx context.Context, tenantID, payoutID str
 func validateAirtelConfirmation(result AirtelConfirmation, amount int64, currency string) error {
 	switch result.Status {
 	case store.StatusFailed:
+		// A failed confirmation may omit amount/currency, but values it
+		// does carry must agree with the operation - a failed result for
+		// a different amount must not be booked against this operation.
+		if result.AmountCents != 0 && result.AmountCents != amount {
+			return money.ErrAmountMismatch
+		}
+		if result.Currency != "" && !strings.EqualFold(result.Currency, currency) {
+			return money.ErrAmountMismatch
+		}
 		return nil
 	case store.StatusSucceeded:
 		if strings.TrimSpace(result.TransactionID) == "" {

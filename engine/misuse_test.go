@@ -483,6 +483,29 @@ func TestQuerySTKPushRejectsMismatchedEcho(t *testing.T) {
 	}
 }
 
+func TestContradictoryTerminalResultIsConflictNotReplay(t *testing.T) {
+	ctx := context.Background()
+	e := New(nosql.NewMemoryStore(), nil, nil, nil, nil, nil)
+	res, err := e.InitiateB2B(ctx, gateway.B2BRequest{
+		TenantID: "t", RecipientShortCode: "600000", AmountCents: 100000,
+		OriginatorConversationID: "b2b-conflict-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != string(store.StatusSucceeded) {
+		t.Fatalf("mock B2B should confirm succeeded, got %s", res.Status)
+	}
+	failResult := []byte(`{"Result":{"OriginatorConversationID":"b2b-conflict-1","ConversationID":"AG_B2B_000001","TransactionID":"T-CONFLICT","ResultCode":1,"ResultDesc":"failed","ResultParameters":{"ResultParameter":[]}}}`)
+	if _, _, err := e.HandleB2BResult(ctx, "t", failResult); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("contradictory terminal result err = %v, want ErrIdempotencyConflict", err)
+	}
+	okResult := []byte(`{"Result":{"OriginatorConversationID":"b2b-conflict-1","ConversationID":"AG_B2B_000001","TransactionID":"T-CONFLICT","ResultCode":0,"ResultDesc":"ok","ResultParameters":{"ResultParameter":[{"Key":"TransactionAmount","Value":"1000.00"}]}}}`)
+	if _, replay, err := e.HandleB2BResult(ctx, "t", okResult); err != nil || !replay {
+		t.Fatalf("matching terminal redelivery = replay=%v err=%v, want replay", replay, err)
+	}
+}
+
 func TestTypedNilDependenciesFallBackToMocks(t *testing.T) {
 	ctx := context.Background()
 	e := New((*nosql.Store)(nil), nil, nil, (*gateway.MockGateway)(nil), nil, nil)

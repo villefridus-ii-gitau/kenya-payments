@@ -175,7 +175,7 @@ func (m *MpesaDaraja) fetchOAuthToken(ctx context.Context) (string, time.Duratio
 	var seconds int64
 	if out.ExpiresIn != "" {
 		seconds, err = out.ExpiresIn.Int64()
-		if err != nil || seconds > math.MaxInt64/int64(time.Second) {
+		if err != nil || seconds < 0 || seconds > math.MaxInt64/int64(time.Second) {
 			return "", 0, fmt.Errorf("invalid Daraja OAuth expiry")
 		}
 	}

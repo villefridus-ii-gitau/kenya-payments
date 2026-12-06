@@ -239,6 +239,7 @@ func VerifyWebhookSignature(secret string, body []byte, signature string) bool {
 }
 
 // SignWebhook produces the HMAC-SHA256 hex signature used by card webhooks.
+// An empty secret yields an empty signature (fail closed, like verification).
 func SignWebhook(secret string, body []byte) string {
 	return gateway.SignCardWebhookHMAC256(secret, body)
 }

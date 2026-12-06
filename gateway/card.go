@@ -197,6 +197,9 @@ func VerifyCardWebhookSignature(secret string, body []byte, sigHeader string) bo
 }
 
 func SignCardWebhookHMAC256(secret string, body []byte) string {
+	if secret == "" {
+		return ""
+	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(body)
 	return hex.EncodeToString(mac.Sum(nil))

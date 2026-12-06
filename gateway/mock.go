@@ -3,7 +3,10 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
+
+	"github.com/villefridus-ii-gitau/kenya-payments/money"
 )
 
 // MockGateway simulates Safaricom Daraja STK Push, B2C, C2B, B2B, reversal,
@@ -58,6 +61,9 @@ func (m *MockGateway) InitCheckout(_ context.Context, req CardCheckoutRequest) (
 }
 
 func (m *MockGateway) QuerySTKPush(_ context.Context, checkoutRequestID string) (*STKQueryResponse, error) {
+	if strings.TrimSpace(checkoutRequestID) == "" {
+		return nil, fmt.Errorf("checkout request ID is required")
+	}
 	return &STKQueryResponse{
 		ResponseCode: "0", ResponseDescription: "Success", CheckoutRequestID: checkoutRequestID,
 		ResultCode: 0, ResultDesc: "The service request has been processed successfully", Settled: true,
@@ -98,6 +104,9 @@ func (m *MockGateway) SendB2B(_ context.Context, req B2BRequest) (*B2BResponse, 
 }
 
 func (m *MockGateway) Reverse(_ context.Context, req ReversalRequest) (*ReversalResponse, error) {
+	if strings.TrimSpace(req.TransactionID) == "" {
+		return nil, fmt.Errorf("transaction ID is required")
+	}
 	if m == nil {
 		return nil, ErrGatewayNotConfigured
 	}
@@ -157,7 +166,11 @@ func (m *MockGateway) QueryTransaction(_ context.Context, _, transactionID strin
 }
 
 func (m *MockGateway) QueryBalance(_ context.Context, msisdn string) (*AirtelBalanceResponse, error) {
-	return &AirtelBalanceResponse{MSISDN: msisdn, Currency: "KES", BalanceCents: 10000000}, nil
+	phone, err := money.NormalizeKenyanMSISDN(msisdn)
+	if err != nil {
+		return nil, err
+	}
+	return &AirtelBalanceResponse{MSISDN: phone, Currency: "KES", BalanceCents: 10000000}, nil
 }
 
 // Compile-time capability assertions.
