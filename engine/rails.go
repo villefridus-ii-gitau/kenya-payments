@@ -45,6 +45,11 @@ func (e *Engine) QuerySTKPush(ctx context.Context, tenantID, checkoutID string) 
 	if res == nil {
 		return nil, fmt.Errorf("provider returned no STK query response")
 	}
+	if strings.TrimSpace(res.CheckoutRequestID) != checkoutID {
+		// Never settle a payment from a query response about a different
+		// (or no) checkout request.
+		return nil, fmt.Errorf("provider STK query response does not match the requested checkout request")
+	}
 	if res.Settled && pi != nil {
 		e.mu.Lock()
 		err = e.update(ctx, func(ctx context.Context) error {
@@ -523,6 +528,11 @@ func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPay
 		return nil, err
 	}
 	po.ExternalRef = strings.TrimSpace(res.TransactionID)
+	if ref := strings.TrimSpace(res.ReferenceID); ref != "" && ref != po.ID {
+		err := fmt.Errorf("provider payout reference %q does not match payout %q", ref, po.ID)
+		e.failReservedPayout(ctx, po, err.Error())
+		return nil, err
+	}
 	return e.completePayoutDispatch(ctx, po, res.Status, "airtel.payout.sent")
 }
 

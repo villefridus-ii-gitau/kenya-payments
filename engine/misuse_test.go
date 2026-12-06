@@ -460,6 +460,29 @@ func TestBlankProviderIDTerminalizesReservation(t *testing.T) {
 	}
 }
 
+type settledOtherSTKQuery struct{}
+
+func (settledOtherSTKQuery) Name() string { return "stub" }
+func (settledOtherSTKQuery) QuerySTKPush(_ context.Context, _ string) (*gateway.STKQueryResponse, error) {
+	return &gateway.STKQueryResponse{CheckoutRequestID: "ws_SOMEONE_ELSE", ResultCode: 0, Settled: true}, nil
+}
+
+func TestQuerySTKPushRejectsMismatchedEcho(t *testing.T) {
+	ctx := context.Background()
+	e := NewWithCapabilities(nosql.NewMemoryStore(), nil, nil, nil, nil, nil, Capabilities{STKQuery: settledOtherSTKQuery{}})
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{TenantID: "t", OrderReference: "ORD-Q", Phone: "0712345678", AmountCents: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.QuerySTKPush(ctx, "t", pi.CheckoutRequestID); err == nil {
+		t.Fatal("query response for a different checkout must not settle ours")
+	}
+	got, _ := e.store.GetPayment(ctx, "t", pi.ID)
+	if got.Status == store.StatusSucceeded {
+		t.Fatal("mismatched query echo settled the payment")
+	}
+}
+
 func TestTypedNilDependenciesFallBackToMocks(t *testing.T) {
 	ctx := context.Background()
 	e := New((*nosql.Store)(nil), nil, nil, (*gateway.MockGateway)(nil), nil, nil)

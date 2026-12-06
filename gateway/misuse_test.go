@@ -132,6 +132,82 @@ func TestCallbackIntegrityHardening(t *testing.T) {
 	}
 }
 
+func TestDirectGatewayValidationAndStrictResponses(t *testing.T) {
+	ctx := context.Background()
+	// Local validation must fire before any network call.
+	mp := NewMpesaDaraja(MpesaConfig{BaseURL: "https://api.example.com", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174379"})
+	if _, err := mp.SendB2B(ctx, B2BRequest{RecipientShortCode: "600000", AmountCents: 100000, CommandID: "BusinessPaymen"}); err == nil || !strings.Contains(err.Error(), "invalid B2B command ID") {
+		t.Fatalf("bad B2B command err = %v", err)
+	}
+	if _, err := mp.SimulateC2B(ctx, C2BSimulateRequest{MSISDN: "0712345678", AmountCents: 150050}); err == nil {
+		t.Fatal("fractional-cent C2B simulation must be rejected")
+	}
+	if _, err := mp.SendB2C(ctx, B2CRequest{AmountKES: 100, MSISDN: "0712345678", CommandID: "Whatever"}); err == nil {
+		t.Fatal("unknown B2C command must be rejected")
+	}
+	card := NewCardGateway(CardConfig{Endpoint: "https://gateway.example.com/checkout", SecretKey: "sk"})
+	if _, err := card.InitCheckout(ctx, CardCheckoutRequest{Email: "not-an-email", AmountCents: 100, Reference: "r1"}); err == nil {
+		t.Fatal("bad card email must be rejected before network")
+	}
+	if _, err := card.InitCheckout(ctx, CardCheckoutRequest{Email: "a@b.co", AmountCents: 100, Reference: "r1", CallbackURL: "http://evil.example.com/cb"}); err == nil {
+		t.Fatal("non-HTTPS card callback URL must be rejected")
+	}
+
+	// Strict response handling against a local Daraja/Airtel double.
+	mode := "badresult"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/oauth/"):
+			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3599}`))
+		case strings.Contains(r.URL.Path, "stkpushquery"):
+			_, _ = w.Write([]byte(`{"ResponseCode":"0","ResultCode":"abc","CheckoutRequestID":"ws_1"}`))
+		case strings.Contains(r.URL.Path, "registerurl"):
+			_, _ = w.Write([]byte(`{}`))
+		case strings.Contains(r.URL.Path, "paymentrequest"):
+			_, _ = w.Write([]byte(`{}`))
+		case strings.Contains(r.URL.Path, "/balance"):
+			_, _ = w.Write([]byte(`{"currency":"KES"}`))
+		case strings.Contains(r.URL.Path, "/transactions/"):
+			_, _ = w.Write([]byte(`{"transaction":{"id":"AT1","status":"SUCCESSFUL","amount":"100.00"}}`))
+		case strings.Contains(r.URL.Path, "disbursements"):
+			if mode == "successfalse" {
+				_, _ = w.Write([]byte(`{"success":false,"message":"Insufficient balance"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	local := NewMpesaDaraja(MpesaConfig{BaseURL: srv.URL, ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174379"})
+	if _, err := local.QuerySTKPush(ctx, "ws_1"); err == nil || !strings.Contains(err.Error(), "ResultCode") {
+		t.Fatalf("malformed ResultCode must error, got %v", err)
+	}
+	if _, err := local.RegisterC2BURLs(ctx, C2BRegisterRequest{ShortCode: "174379", ConfirmationURL: "https://cb.ke/confirm"}); err == nil {
+		t.Fatal("empty Daraja acceptance must not be success")
+	}
+	if _, err := local.SendB2B(ctx, B2BRequest{RecipientShortCode: "600000", AmountCents: 100000}); err == nil {
+		t.Fatal("empty B2B response must not be success")
+	}
+	air := NewAirtelMoney(AirtelConfig{BaseURL: srv.URL, Token: "static"})
+	mode = "successfalse"
+	if _, err := air.Disburse(ctx, AirtelPayoutRequest{PayoutID: "po1", MSISDN: "0712345678", AmountCents: 100000}); err == nil || !strings.Contains(err.Error(), "Insufficient balance") {
+		t.Fatalf("success:false disbursement err = %v", err)
+	}
+	if _, err := air.QueryBalance(ctx, "0712345678"); err == nil {
+		t.Fatal("missing Airtel balance field must error, not read as zero")
+	}
+	st, err := air.QueryTransaction(ctx, "0712345678", "AT1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ResultCode != "" {
+		t.Fatalf("missing Airtel resultCode = %q, want empty (not <nil>)", st.ResultCode)
+	}
+}
+
 func TestCallbackParsersRejectMalformedFinancialData(t *testing.T) {
 	if _, err := ParseC2BCallback([]byte(`{"TransID":"T1","TransAmount":"-100.00"}`)); err == nil {
 		t.Fatal("negative C2B amount must be rejected")

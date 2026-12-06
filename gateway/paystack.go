@@ -38,13 +38,13 @@ func parsePaystackCheckout(raw []byte, expectedRef string) (*CardCheckoutRespons
 	if !response.Status {
 		return nil, &ProviderError{Provider: "paystack", Endpoint: "checkout", StatusCode: 200, Message: sanitizeErrorText(response.Message)}
 	}
-	if response.Data.Reference == "" || expectedRef != "" && response.Data.Reference != expectedRef {
+	if strings.TrimSpace(response.Data.Reference) == "" || expectedRef != "" && strings.TrimSpace(response.Data.Reference) != strings.TrimSpace(expectedRef) {
 		return nil, fmt.Errorf("Paystack checkout reference does not match the request")
 	}
 	if err := validEndpoint(response.Data.URL, "Paystack checkout URL"); err != nil {
 		return nil, err
 	}
-	return &CardCheckoutResponse{Provider: "paystack", Reference: response.Data.Reference, CheckoutURL: response.Data.URL}, nil
+	return &CardCheckoutResponse{Provider: "paystack", Reference: strings.TrimSpace(response.Data.Reference), CheckoutURL: strings.TrimSpace(response.Data.URL)}, nil
 }
 
 // PaystackWebhookVerifier verifies the current and legacy Paystack signatures.

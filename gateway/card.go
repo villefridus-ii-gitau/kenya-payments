@@ -68,6 +68,24 @@ func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest)
 	if req.AmountCents <= 0 || req.AmountCents > 25000000 {
 		return nil, fmt.Errorf("invalid card amount %d cents (allowed 1 to 25000000)", req.AmountCents)
 	}
+	if email := strings.TrimSpace(req.Email); email == "" || strings.Count(email, "@") != 1 || strings.ContainsAny(email, " \t\r\n") {
+		return nil, fmt.Errorf("a valid email is required")
+	} else {
+		req.Email = email
+	}
+	req.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
+	if req.Currency == "" {
+		req.Currency = "KES"
+	}
+	if len(req.Currency) != 3 {
+		return nil, fmt.Errorf("invalid card currency %q", req.Currency)
+	}
+	req.CallbackURL = strings.TrimSpace(req.CallbackURL)
+	if req.CallbackURL != "" {
+		if err := validEndpoint(req.CallbackURL, "callback_url"); err != nil {
+			return nil, err
+		}
+	}
 	data := map[string]any{
 		"email":        req.Email,
 		"amount":       req.AmountCents,
@@ -118,14 +136,14 @@ func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest)
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("invalid card gateway response: %w", err)
 	}
-	u := out.AuthorizationURL
+	u := strings.TrimSpace(out.AuthorizationURL)
 	if u == "" {
-		u = out.CheckoutURL
+		u = strings.TrimSpace(out.CheckoutURL)
 	}
 	if u == "" {
 		return nil, fmt.Errorf("card gateway response missing authorization_url/checkout_url")
 	}
-	return &CardCheckoutResponse{Provider: "card_gateway", Reference: req.Reference, CheckoutURL: u}, nil
+	return &CardCheckoutResponse{Provider: "card_gateway", Reference: strings.TrimSpace(req.Reference), CheckoutURL: u}, nil
 }
 
 // VerifyCardWebhookSignature validates HMAC-SHA512 (Paystack style) or HMAC-SHA256

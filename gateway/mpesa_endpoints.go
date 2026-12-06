@@ -43,7 +43,8 @@ func (m *MpesaDaraja) QuerySTKPush(ctx context.Context, checkoutRequestID string
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
-	if strings.TrimSpace(checkoutRequestID) == "" {
+	checkoutRequestID = strings.TrimSpace(checkoutRequestID)
+	if checkoutRequestID == "" {
 		return nil, fmt.Errorf("checkout request ID is required")
 	}
 	token, err := m.getOAuthToken(ctx)
@@ -70,12 +71,17 @@ func (m *MpesaDaraja) QuerySTKPush(ctx context.Context, checkoutRequestID string
 	if err := requireProviderAccepted(&out); err != nil {
 		return nil, err
 	}
-	code64, _ := strconv.ParseInt(out.ResultCode, 10, 32)
+	// A malformed ResultCode must error, never be read as 0 (settled):
+	// the old ignored ParseInt error mapped "abc" to a settled payment.
+	code64, err := jsonIntStrict(strings.TrimSpace(out.ResultCode))
+	if err != nil {
+		return nil, fmt.Errorf("invalid ResultCode in Daraja STK query response: %w", err)
+	}
 	return &STKQueryResponse{
 		ResponseCode: out.ResponseCode, ResponseDescription: out.ResponseDescription,
 		MerchantRequestID: out.MerchantRequestID, CheckoutRequestID: out.CheckoutRequestID,
 		ResultCode: int(code64), ResultDesc: out.ResultDesc,
-		Settled: out.ResultCode == "0",
+		Settled: code64 == 0,
 	}, nil
 }
 
@@ -100,14 +106,27 @@ func (m *MpesaDaraja) RegisterC2BURLs(ctx context.Context, req C2BRegisterReques
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	req.ShortCode = strings.TrimSpace(req.ShortCode)
+	req.ConfirmationURL = strings.TrimSpace(req.ConfirmationURL)
+	req.ValidationURL = strings.TrimSpace(req.ValidationURL)
 	if req.ShortCode == "" || req.ConfirmationURL == "" {
 		return nil, fmt.Errorf("short code and confirmation URL are required")
 	}
-	respType := req.ResponseType
-	if respType == "" {
-		respType = ResponseTypeCompleted
+	if err := validEndpoint(req.ConfirmationURL, "ConfirmationURL"); err != nil {
+		return nil, err
 	}
-	if respType != ResponseTypeCompleted && respType != ResponseTypeCancelled {
+	if req.ValidationURL != "" {
+		if err := validEndpoint(req.ValidationURL, "ValidationURL"); err != nil {
+			return nil, err
+		}
+	}
+	respType := strings.TrimSpace(req.ResponseType)
+	switch {
+	case respType == "" || strings.EqualFold(respType, ResponseTypeCompleted):
+		respType = ResponseTypeCompleted
+	case strings.EqualFold(respType, ResponseTypeCancelled):
+		respType = ResponseTypeCancelled
+	default:
 		return nil, fmt.Errorf("invalid C2B response type %q", respType)
 	}
 	token, err := m.getOAuthToken(ctx)
@@ -162,24 +181,28 @@ func (m *MpesaDaraja) SimulateC2B(ctx context.Context, req C2BSimulateRequest) (
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
-	if req.AmountCents <= 0 {
-		return nil, fmt.Errorf("positive amount is required")
+	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
+		return nil, err
+	}
+	if req.AmountCents%100 != 0 {
+		return nil, fmt.Errorf("amount must be a whole number of shillings")
 	}
 	msisdn, err := money.NormalizeKenyanMSISDN(req.MSISDN)
 	if err != nil {
 		return nil, err
 	}
-	cmd := req.CommandID
+	cmd := strings.TrimSpace(req.CommandID)
 	if cmd == "" {
 		cmd = CommandPayBill
 	}
 	if cmd != CommandPayBill && cmd != CommandBuyGoods {
 		return nil, fmt.Errorf("invalid C2B command ID %q", cmd)
 	}
-	shortCode := req.ShortCode
+	shortCode := firstNonEmpty(req.ShortCode, m.cfg.ShortCode)
 	if shortCode == "" {
-		shortCode = m.cfg.ShortCode
+		return nil, fmt.Errorf("short code is required")
 	}
+	req.BillRefNumber = strings.TrimSpace(req.BillRefNumber)
 	token, err := m.getOAuthToken(ctx)
 	if err != nil {
 		return nil, err
@@ -253,11 +276,41 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	req.RecipientShortCode = strings.TrimSpace(req.RecipientShortCode)
+	req.OriginatorConversationID = strings.TrimSpace(req.OriginatorConversationID)
+	req.AccountReference = strings.TrimSpace(req.AccountReference)
 	if req.RecipientShortCode == "" || req.AmountCents <= 0 {
 		return nil, fmt.Errorf("recipient short code and positive amount are required")
 	}
+	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
+		return nil, err
+	}
+	if req.AmountCents%100 != 0 {
+		return nil, fmt.Errorf("amount must be a whole number of shillings")
+	}
 	if err := req.ValidateRecipientIdentifierType(); err != nil {
 		return nil, err
+	}
+	commandID := strings.TrimSpace(req.CommandID)
+	if commandID == "" {
+		commandID = "BusinessPayment"
+	}
+	switch commandID {
+	case "BusinessPayment", "BusinessPayBill", "BusinessBuyGoods", "DisburseFundsToBusiness":
+	default:
+		return nil, fmt.Errorf("invalid B2B command ID %q", req.CommandID)
+	}
+	timeoutURL := firstNonEmpty(req.QueueTimeOutURL, m.cfg.B2BTimeoutURL, m.cfg.B2CTimeoutURL)
+	resultURL := firstNonEmpty(req.ResultURL, m.cfg.B2BResultURL, m.cfg.B2CResultURL)
+	if timeoutURL != "" {
+		if err := validEndpoint(timeoutURL, "QueueTimeOutURL"); err != nil {
+			return nil, err
+		}
+	}
+	if resultURL != "" {
+		if err := validEndpoint(resultURL, "ResultURL"); err != nil {
+			return nil, err
+		}
 	}
 	token, err := m.getOAuthToken(ctx)
 	if err != nil {
@@ -274,7 +327,7 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 		"OriginatorConversationID": req.OriginatorConversationID,
 		"Initiator":                m.cfg.InitiatorName,
 		"SecurityCredential":       m.cfg.SecurityCredential,
-		"CommandID":                defaultString(req.CommandID, "BusinessPayment"),
+		"CommandID":                commandID,
 		"SenderIdentifierType":     MpesaIdentifierShortCode,
 		"RecieverIdentifierType":   defaultString(req.RecipientIdentifierType, MpesaIdentifierShortCode),
 		"Amount":                   amountStringFromCents(req.AmountCents),
@@ -282,8 +335,8 @@ func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse
 		"PartyB":                   req.RecipientShortCode,
 		"AccountReference":         req.AccountReference,
 		"Remarks":                  defaultString(req.Remarks, "B2B transfer"),
-		"QueueTimeOutURL":          firstNonEmpty(req.QueueTimeOutURL, m.cfg.B2BTimeoutURL, m.cfg.B2CTimeoutURL),
-		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2BResultURL, m.cfg.B2CResultURL),
+		"QueueTimeOutURL":          timeoutURL,
+		"ResultURL":                resultURL,
 		"Occasion":                 req.OriginatorConversationID,
 	}, token, &out); err != nil {
 		return nil, err
@@ -324,8 +377,21 @@ func (m *MpesaDaraja) Reverse(ctx context.Context, req ReversalRequest) (*Revers
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
-	if strings.TrimSpace(req.TransactionID) == "" {
+	req.TransactionID = strings.TrimSpace(req.TransactionID)
+	if req.TransactionID == "" {
 		return nil, fmt.Errorf("transaction ID is required")
+	}
+	timeoutURL := firstNonEmpty(req.TimeoutURL, m.cfg.ReversalTimeoutURL, m.cfg.B2CTimeoutURL)
+	resultURL := firstNonEmpty(req.ResultURL, m.cfg.ReversalResultURL, m.cfg.B2CResultURL)
+	if timeoutURL != "" {
+		if err := validEndpoint(timeoutURL, "QueueTimeOutURL"); err != nil {
+			return nil, err
+		}
+	}
+	if resultURL != "" {
+		if err := validEndpoint(resultURL, "ResultURL"); err != nil {
+			return nil, err
+		}
 	}
 	revType := req.ReversalType
 	if revType == "" {
@@ -349,8 +415,8 @@ func (m *MpesaDaraja) Reverse(ctx context.Context, req ReversalRequest) (*Revers
 		"TransactionID":            req.TransactionID,
 		"PartyA":                   m.cfg.ShortCode,
 		"Remarks":                  defaultString(req.Remarks, "Reversal"),
-		"QueueTimeOutURL":          firstNonEmpty(req.TimeoutURL, m.cfg.ReversalTimeoutURL, m.cfg.B2CTimeoutURL),
-		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.ReversalResultURL, m.cfg.B2CResultURL),
+		"QueueTimeOutURL":          timeoutURL,
+		"ResultURL":                resultURL,
 		"Occasion":                 req.TransactionID,
 	}
 	if revType == ReversalPartial {
@@ -405,6 +471,18 @@ func (m *MpesaDaraja) TransactionStatus(ctx context.Context, req TransactionStat
 	if err != nil {
 		return nil, err
 	}
+	resultURL := firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL)
+	timeoutURL := firstNonEmpty(req.TimeoutURL, m.cfg.B2CTimeoutURL)
+	if resultURL != "" {
+		if err := validEndpoint(resultURL, "ResultURL"); err != nil {
+			return nil, err
+		}
+	}
+	if timeoutURL != "" {
+		if err := validEndpoint(timeoutURL, "QueueTimeOutURL"); err != nil {
+			return nil, err
+		}
+	}
 	var out struct {
 		ConversationID           string `json:"ConversationID"`
 		OriginatorConversationID string `json:"OriginatorConversationID"`
@@ -419,8 +497,8 @@ func (m *MpesaDaraja) TransactionStatus(ctx context.Context, req TransactionStat
 		"OriginalConversationID": req.OriginalConversationID,
 		"PartyA":                 m.cfg.ShortCode,
 		"IdentifierType":         MpesaIdentifierShortCode,
-		"ResultURL":              firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL),
-		"QueueTimeOutURL":        firstNonEmpty(req.TimeoutURL, m.cfg.B2CTimeoutURL),
+		"ResultURL":              resultURL,
+		"QueueTimeOutURL":        timeoutURL,
 		"Remarks":                defaultString(req.Remarks, "Status query"),
 		"Occasion":               firstNonEmpty(req.TransactionID, req.OriginalConversationID),
 	}, token, &out); err != nil {
@@ -455,6 +533,18 @@ func (m *MpesaDaraja) AccountBalance(ctx context.Context, req AccountBalanceRequ
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
+	resultURL := firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL)
+	timeoutURL := firstNonEmpty(req.TimeoutURL, m.cfg.B2CTimeoutURL)
+	if resultURL != "" {
+		if err := validEndpoint(resultURL, "ResultURL"); err != nil {
+			return nil, err
+		}
+	}
+	if timeoutURL != "" {
+		if err := validEndpoint(timeoutURL, "QueueTimeOutURL"); err != nil {
+			return nil, err
+		}
+	}
 	token, err := m.getOAuthToken(ctx)
 	if err != nil {
 		return nil, err
@@ -472,8 +562,8 @@ func (m *MpesaDaraja) AccountBalance(ctx context.Context, req AccountBalanceRequ
 		"CommandID":                "AccountBalance",
 		"PartyA":                   m.cfg.ShortCode,
 		"IdentifierType":           MpesaIdentifierShortCode,
-		"ResultURL":                firstNonEmpty(req.ResultURL, m.cfg.B2CResultURL),
-		"QueueTimeOutURL":          firstNonEmpty(req.TimeoutURL, m.cfg.B2CTimeoutURL),
+		"ResultURL":                resultURL,
+		"QueueTimeOutURL":          timeoutURL,
 		"Remarks":                  defaultString(req.Remarks, "Balance query"),
 	}, token, &out); err != nil {
 		return nil, err
@@ -505,10 +595,10 @@ func (m *MpesaDaraja) do(ctx context.Context, path string, payload any, token st
 }
 
 func defaultString(v, fallback string) string {
-	if strings.TrimSpace(v) == "" {
-		return fallback
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		return trimmed
 	}
-	return v
+	return fallback
 }
 
 // requireProviderAccepted fails closed when Daraja accepts the HTTP request
@@ -519,16 +609,21 @@ func requireProviderAccepted(out any) error {
 	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
-	if v.Kind() != reflect.Struct {
-		return nil
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return fmt.Errorf("Daraja response is missing ResponseCode")
 	}
 	codeField := v.FieldByName("ResponseCode")
 	descField := v.FieldByName("ResponseDescription")
 	if !codeField.IsValid() || codeField.Kind() != reflect.String {
 		return nil
 	}
-	code := codeField.String()
-	if code == "" || code == "0" {
+	code := strings.TrimSpace(codeField.String())
+	if code == "" {
+		// An accepted-looking HTTP 200 with no ResponseCode ({} or an
+		// empty body decoded to zero values) is not acceptance.
+		return fmt.Errorf("Daraja response is missing ResponseCode")
+	}
+	if code == "0" {
 		return nil
 	}
 	desc := ""

@@ -106,6 +106,22 @@ func (a *AirtelMoney) getOAuthToken(ctx context.Context) (string, error) {
 	return out.AccessToken, nil
 }
 
+// airtelEnvelope captures the success flag Airtel returns on money-moving
+// calls. A HTTP 200 with {"success":false} must not be treated as an
+// initiated payment (the old nil-out calls discarded the body entirely).
+type airtelEnvelope struct {
+	Success *bool  `json:"success"`
+	Message string `json:"message"`
+	Status  string `json:"status"`
+}
+
+func (e *airtelEnvelope) check() error {
+	if e != nil && e.Success != nil && !*e.Success {
+		return fmt.Errorf("Airtel rejected request: %s", sanitizeErrorText(firstNonEmpty(e.Message, e.Status)))
+	}
+	return nil
+}
+
 func (a *AirtelMoney) do(ctx context.Context, method, path string, payload any, out any) error {
 	token, err := a.getOAuthToken(ctx)
 	if err != nil {
@@ -132,9 +148,13 @@ func (a *AirtelMoney) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 	if err != nil {
 		return nil, err
 	}
-	if req.AmountKES <= 0 {
-		return nil, fmt.Errorf("positive AmountKES is required")
+	if req.AmountKES <= 0 || req.AmountKES > money.MaxMpesaSingleTxCents/100 {
+		return nil, fmt.Errorf("invalid Airtel STK amount %v KES (allowed 1 to 250000)", req.AmountKES)
 	}
+	if strings.TrimSpace(req.PaymentID) == "" {
+		return nil, fmt.Errorf("payment ID is required")
+	}
+	req.PaymentID = strings.TrimSpace(req.PaymentID)
 	local9 := strings.TrimPrefix(msisdn, "254")
 	payload := map[string]any{
 		"reference": req.AccountRef,
@@ -145,7 +165,11 @@ func (a *AirtelMoney) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 			"amount": req.AmountKES, "country": "KE", "currency": "KES", "id": req.PaymentID,
 		},
 	}
-	if err := a.do(ctx, "POST", "/merchant/v1/payments/", payload, nil); err != nil {
+	var env airtelEnvelope
+	if err := a.do(ctx, "POST", "/merchant/v1/payments/", payload, &env); err != nil {
+		return nil, err
+	}
+	if err := env.check(); err != nil {
 		return nil, err
 	}
 	return &STKResponse{

@@ -99,8 +99,14 @@ func doJSON(ctx context.Context, client *http.Client, method, endpoint string, p
 		return parseProviderError("provider", endpoint, resp.StatusCode, raw)
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if out == nil || len(trimmed) == 0 {
+	if out == nil {
 		return nil
+	}
+	if len(trimmed) == 0 {
+		// A 2xx with an empty body cannot confirm an operation that
+		// expects a response payload; treating it as zero-value success
+		// fabricated pending operations with empty provider IDs.
+		return fmt.Errorf("invalid provider JSON response: empty body")
 	}
 	if bytes.Equal(trimmed, []byte("null")) {
 		return fmt.Errorf("invalid provider JSON response: null")

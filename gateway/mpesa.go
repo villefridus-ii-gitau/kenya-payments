@@ -190,19 +190,21 @@ func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 	if req.AmountKES <= 0 || req.AmountKES > money.MaxMpesaSingleTxCents/100 {
 		return nil, fmt.Errorf("invalid STK amount %v KES (allowed 1 to 250000)", req.AmountKES)
 	}
-	tok, err := m.getOAuthToken(ctx)
-	if err != nil {
-		return nil, err
-	}
 	msisdn, err := money.NormalizeKenyanMSISDN(req.MSISDN)
 	if err != nil {
 		return nil, err
 	}
-	pwd, ts := m.Password(time.Now())
-	cbURL := req.CallbackURL
-	if cbURL == "" {
-		cbURL = m.cfg.CallbackURL
+	cbURL := firstNonEmpty(req.CallbackURL, m.cfg.CallbackURL)
+	if cbURL != "" {
+		if err := validEndpoint(cbURL, "CallBackURL"); err != nil {
+			return nil, err
+		}
 	}
+	tok, err := m.getOAuthToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pwd, ts := m.Password(time.Now())
 	payload, _ := json.Marshal(map[string]any{
 		"BusinessShortCode": m.cfg.ShortCode,
 		"Password":          pwd,
@@ -245,16 +247,18 @@ func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
-	if out.ResponseCode != "" && out.ResponseCode != "0" {
-		return nil, fmt.Errorf("Daraja STK error %s: %s", out.ResponseCode, out.ResponseDescription)
+	if code := strings.TrimSpace(out.ResponseCode); code == "" {
+		return nil, fmt.Errorf("Daraja STK response missing ResponseCode: %s", errorBody(raw))
+	} else if code != "0" {
+		return nil, fmt.Errorf("Daraja STK error %s: %s", code, out.ResponseDescription)
 	}
-	if out.CheckoutRequestID == "" {
+	if strings.TrimSpace(out.CheckoutRequestID) == "" {
 		return nil, fmt.Errorf("Daraja STK response missing CheckoutRequestID: %s", errorBody(raw))
 	}
 	return &STKResponse{
 		Provider:          "mpesa_daraja",
-		CheckoutRequestID: out.CheckoutRequestID,
-		MerchantRequestID: out.MerchantRequestID,
+		CheckoutRequestID: strings.TrimSpace(out.CheckoutRequestID),
+		MerchantRequestID: strings.TrimSpace(out.MerchantRequestID),
 		CustomerMessage:   out.CustomerMessage,
 	}, nil
 }
@@ -267,21 +271,38 @@ func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse
 	if req.AmountKES <= 0 || req.AmountKES > money.MaxMpesaSingleTxCents/100 {
 		return nil, fmt.Errorf("invalid B2C amount %v KES (allowed 1 to 250000)", req.AmountKES)
 	}
-	tok, err := m.getOAuthToken(ctx)
-	if err != nil {
-		return nil, err
-	}
 	msisdn, err := money.NormalizeKenyanMSISDN(req.MSISDN)
 	if err != nil {
 		return nil, err
 	}
-	cmd := req.CommandID
+	req.PayoutID = strings.TrimSpace(req.PayoutID)
+	if req.PayoutID == "" {
+		return nil, fmt.Errorf("payout ID is required")
+	}
+	cmd := strings.TrimSpace(req.CommandID)
 	if cmd == "" {
 		cmd = "BusinessPayment"
 	}
-	resURL := req.CallbackURL
-	if resURL == "" {
-		resURL = m.cfg.B2CResultURL
+	switch cmd {
+	case "SalaryPayment", "BusinessPayment", "PromotionPayment":
+	default:
+		return nil, fmt.Errorf("invalid B2C command ID %q", req.CommandID)
+	}
+	resURL := firstNonEmpty(req.CallbackURL, m.cfg.B2CResultURL)
+	timeoutURL := firstNonEmpty(m.cfg.B2CTimeoutURL)
+	if resURL != "" {
+		if err := validEndpoint(resURL, "ResultURL"); err != nil {
+			return nil, err
+		}
+	}
+	if timeoutURL != "" {
+		if err := validEndpoint(timeoutURL, "QueueTimeOutURL"); err != nil {
+			return nil, err
+		}
+	}
+	tok, err := m.getOAuthToken(ctx)
+	if err != nil {
+		return nil, err
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"OriginatorConversationID": req.PayoutID,
@@ -292,7 +313,7 @@ func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse
 		"PartyA":                   m.cfg.ShortCode,
 		"PartyB":                   msisdn,
 		"Remarks":                  req.Remarks,
-		"QueueTimeOutURL":          m.cfg.B2CTimeoutURL,
+		"QueueTimeOutURL":          timeoutURL,
 		"ResultURL":                resURL,
 		"Occasion":                 req.PayoutID,
 	})
@@ -324,13 +345,18 @@ func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("invalid Daraja B2C response: %w", err)
 	}
-	if out.ResponseCode != "" && out.ResponseCode != "0" {
-		return nil, fmt.Errorf("Daraja B2C error %s: %s", out.ResponseCode, out.ResponseDescription)
+	if code := strings.TrimSpace(out.ResponseCode); code == "" {
+		return nil, fmt.Errorf("Daraja B2C response missing ResponseCode: %s", errorBody(raw))
+	} else if code != "0" {
+		return nil, fmt.Errorf("Daraja B2C error %s: %s", code, out.ResponseDescription)
+	}
+	if strings.TrimSpace(out.ConversationID) == "" && strings.TrimSpace(out.OriginatorConversationID) == "" {
+		return nil, fmt.Errorf("Daraja B2C response missing conversation IDs: %s", errorBody(raw))
 	}
 	return &B2CResponse{
 		Provider:                 "mpesa_daraja",
-		OriginatorConversationID: out.OriginatorConversationID,
-		ConversationID:           out.ConversationID,
+		OriginatorConversationID: strings.TrimSpace(out.OriginatorConversationID),
+		ConversationID:           strings.TrimSpace(out.ConversationID),
 		Status:                   "pending",
 	}, nil
 }

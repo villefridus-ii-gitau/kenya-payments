@@ -25,7 +25,8 @@ func (a *AirtelMoney) QueryTransaction(ctx context.Context, msisdn, transactionI
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
-	if strings.TrimSpace(transactionID) == "" {
+	transactionID = strings.TrimSpace(transactionID)
+	if transactionID == "" {
 		return nil, fmt.Errorf("transaction ID is required")
 	}
 	phone, err := money.NormalizeKenyanMSISDN(msisdn)
@@ -51,7 +52,7 @@ func (a *AirtelMoney) QueryTransaction(ctx context.Context, msisdn, transactionI
 		return nil, err
 	}
 	tx := out.Transaction
-	id := fmt.Sprint(firstNonNil(tx.ID, transactionID))
+	id := scalarID(firstNonNil(tx.ID, transactionID))
 	status := firstNonEmpty(tx.Status, out.Status)
 	amountRaw := jsonAmountString(tx.Amount)
 	if amountRaw == "" {
@@ -60,14 +61,14 @@ func (a *AirtelMoney) QueryTransaction(ctx context.Context, msisdn, transactionI
 	amount := int64(0)
 	if amountRaw != "" {
 		amount, err = parseKESAmountToCents(amountRaw)
-		if err != nil {
-			return nil, fmt.Errorf("invalid Airtel transaction amount: %w", err)
+		if err != nil || amount < 0 {
+			return nil, fmt.Errorf("invalid Airtel transaction amount: %q", amountRaw)
 		}
 	}
 	return &AirtelTransactionStatus{
 		TransactionID: id, Status: status, AmountCents: amount,
 		Currency: firstNonEmpty(tx.Currency, out.Currency, "KES"),
-		MSISDN:   firstNonEmpty(tx.MSISDN, phone), ResultCode: fmt.Sprint(firstNonNil(tx.ResultCode, out.ResultCode)),
+		MSISDN:   firstNonEmpty(tx.MSISDN, phone), ResultCode: scalarID(firstNonNil(tx.ResultCode, out.ResultCode)),
 	}, nil
 }
 
@@ -103,6 +104,10 @@ func (a *AirtelMoney) QueryBalance(ctx context.Context, msisdn string) (*AirtelB
 	raw := out.Balance
 	if raw == nil {
 		raw = out.BalanceInfo.Balance
+	}
+	if raw == nil {
+		// A missing balance field is not a zero balance.
+		return nil, fmt.Errorf("Airtel balance response is missing the balance field")
 	}
 	amount := int64(0)
 	if raw != nil {
@@ -140,13 +145,14 @@ func (a *AirtelMoney) Refund(ctx context.Context, req AirtelRefundRequest) (*Air
 		return nil, err
 	}
 	ctx = ctxOrBackground(ctx)
-	if strings.TrimSpace(req.OriginalTransactionID) == "" {
+	req.OriginalTransactionID = strings.TrimSpace(req.OriginalTransactionID)
+	if req.OriginalTransactionID == "" {
 		return nil, fmt.Errorf("original transaction ID is required")
 	}
-	if req.AmountCents <= 0 {
-		return nil, fmt.Errorf("positive refund amount is required")
+	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
+		return nil, err
 	}
-	ref := req.ReferenceID
+	ref := strings.TrimSpace(req.ReferenceID)
 	if ref == "" {
 		var err error
 		ref, err = NewAirtelReference()
@@ -162,14 +168,18 @@ func (a *AirtelMoney) Refund(ctx context.Context, req AirtelRefundRequest) (*Air
 			"id":                    ref,
 		},
 	}
-	if req.MSISDN != "" {
+	if strings.TrimSpace(req.MSISDN) != "" {
 		phone, err := money.NormalizeKenyanMSISDN(req.MSISDN)
 		if err != nil {
 			return nil, err
 		}
 		payload["subscriber"] = map[string]any{"msisdn": strings.TrimPrefix(phone, "254"), "country": "KE", "currency": "KES"}
 	}
-	if err := a.do(ctx, "POST", "/merchant/v1/refund/", payload, nil); err != nil {
+	var env airtelEnvelope
+	if err := a.do(ctx, "POST", "/merchant/v1/refund/", payload, &env); err != nil {
+		return nil, err
+	}
+	if err := env.check(); err != nil {
 		return nil, err
 	}
 	return &AirtelRefundResponse{
@@ -219,10 +229,10 @@ func (a *AirtelMoney) Disburse(ctx context.Context, req AirtelPayoutRequest) (*A
 	if err != nil {
 		return nil, err
 	}
-	if req.AmountCents <= 0 {
-		return nil, fmt.Errorf("positive disbursement amount is required")
+	if err := money.ValidateMpesaAmount(req.AmountCents); err != nil {
+		return nil, err
 	}
-	reference := req.PayoutID
+	reference := strings.TrimSpace(req.PayoutID)
 	if reference == "" {
 		reference, err = uuid4()
 		if err != nil {
@@ -238,7 +248,11 @@ func (a *AirtelMoney) Disburse(ctx context.Context, req AirtelPayoutRequest) (*A
 			"currency": "KES", "description": defaultString(req.Remarks, "Payout"),
 		},
 	}
-	if err := a.do(ctx, "POST", "/payments/v1/disbursements/", payload, nil); err != nil {
+	var env airtelEnvelope
+	if err := a.do(ctx, "POST", "/payments/v1/disbursements/", payload, &env); err != nil {
+		return nil, err
+	}
+	if err := env.check(); err != nil {
 		return nil, err
 	}
 	return &AirtelPayoutResponse{
