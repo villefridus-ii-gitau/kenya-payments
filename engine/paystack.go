@@ -12,6 +12,10 @@ import (
 
 // HandlePaystackCharge applies a charge after the caller verifies its signature.
 func (e *Engine) HandlePaystackCharge(ctx context.Context, tenantID string, raw []byte) (*store.PaymentIntent, bool, error) {
+	if err := e.ready(); err != nil {
+		return nil, false, err
+	}
+	ctx = ctxOrBackground(ctx)
 	charge, err := gateway.ParsePaystackCharge(raw)
 	if err != nil || charge == nil {
 		return nil, false, err

@@ -38,6 +38,29 @@ func TestNewRejectsMisconfiguredGateways(t *testing.T) {
 	_ = hub.Close()
 }
 
+func TestNewToleratesNilContextAndTypedNilConfigs(t *testing.T) {
+	hub, err := payments.NewContext(nil, payments.Config{
+		Mpesa:  (*gateway.MpesaConfig)(nil),
+		Airtel: (*gateway.AirtelConfig)(nil),
+		Card:   (*gateway.CardConfig)(nil),
+	})
+	if err != nil {
+		t.Fatalf("typed-nil configs must be treated as absent: %v", err)
+	}
+	if err := hub.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Double Close is idempotent, and a hand-built hub with a typed-nil
+	// store closes without panicking.
+	if err := hub.Close(); err != nil {
+		t.Fatalf("second Close = %v", err)
+	}
+	manual := &payments.PaymentHub{}
+	if err := manual.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProductionOpensConfiguredDatabase(t *testing.T) {
 	ctx := t.Context()
 	t.Run("dedicated", func(t *testing.T) {

@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // ProviderError is a normalized, bounded error returned by M-Pesa, Airtel and
@@ -27,6 +29,9 @@ type ProviderError struct {
 }
 
 func (e *ProviderError) Error() string {
+	if e == nil {
+		return "provider error"
+	}
 	parts := []string{fmt.Sprintf("%s %s HTTP %d", e.Provider, e.Endpoint, e.StatusCode)}
 	if e.Code != "" {
 		parts = append(parts, "code="+e.Code)
@@ -37,9 +42,23 @@ func (e *ProviderError) Error() string {
 	return strings.Join(parts, ": ")
 }
 
+// ErrGatewayNotConfigured is returned by gateway methods invoked on a nil
+// or zero-value adapter instead of panicking on a nil client/config.
+var ErrGatewayNotConfigured = errors.New("payment gateway is not configured")
+
+// ctxOrBackground keeps a nil context from panicking inside net/http,
+// which rejects nil contexts in NewRequestWithContext.
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // doJSON performs a bounded, context-aware JSON call shared by every provider.
 // It decodes the 2xx response into out (when non-nil) and normalizes failures.
 func doJSON(ctx context.Context, client *http.Client, method, endpoint string, payload any, headers map[string]string, out any) error {
+	ctx = ctxOrBackground(ctx)
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -60,13 +79,18 @@ func doJSON(ctx context.Context, client *http.Client, method, endpoint string, p
 		req.Header.Set(k, v)
 	}
 	if client == nil {
-		client = http.DefaultClient
+		// Never fall back to http.DefaultClient: it bypasses the provider
+		// transport's HTTPS floor, redirect and size protections.
+		return ErrGatewayNotConfigured
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	if resp == nil {
+		return fmt.Errorf("provider transport returned no response")
+	}
+	defer closeBody(resp.Body)
 	raw, err := readProviderResponse(resp.Body)
 	if err != nil {
 		return err
@@ -151,25 +175,35 @@ func scalarString(v any) string {
 }
 
 // sanitizeErrorText keeps untrusted provider text on one line so error logs
-// cannot be forged with embedded control characters.
+// cannot be forged with embedded control characters. Truncation happens on
+// a rune boundary so multi-byte characters are never split.
 func sanitizeErrorText(s string) string {
-	if len(s) > maxErrorBodyBytes {
-		s = s[:maxErrorBodyBytes] + "...[truncated]"
-	}
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case '\n', '\r', '\t', '\x00':
-			return ' '
-		default:
-			return r
+	var b strings.Builder
+	b.Grow(min(len(s), maxErrorBodyBytes))
+	truncated := false
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			r = ' '
 		}
-	}, s)
+		if b.Len()+len(string(r)) > maxErrorBodyBytes {
+			truncated = true
+			break
+		}
+		b.WriteRune(r)
+	}
+	if truncated {
+		return b.String() + "...[truncated]"
+	}
+	return b.String()
 }
 
+// firstNonEmpty returns the first value that is non-empty after trimming,
+// in trimmed form: a whitespace-only URL or ID must never win over a real
+// fallback (or be sent to a provider verbatim).
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
-		if v != "" {
-			return v
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
 		}
 	}
 	return ""
@@ -192,7 +226,16 @@ func uuid4() (string, error) {
 // "1,500.50", "-0.50") to exact integer cents without floating point rounding.
 // It rejects malformed and overflowing values instead of wrapping to nonsense.
 func parseKESAmountToCents(raw string) (int64, error) {
-	s := strings.ReplaceAll(strings.TrimSpace(raw), ",", "")
+	s := strings.TrimSpace(raw)
+	if strings.Contains(s, ",") {
+		// Commas are only accepted as correctly placed thousands
+		// separators in the major part ("1,500.50"); "1,2,3" or ",1500"
+		// are malformed amounts, not "+1500".
+		if !validThousandsGrouping(s) {
+			return 0, fmt.Errorf("invalid amount %q", raw)
+		}
+		s = strings.ReplaceAll(s, ",", "")
+	}
 	if s == "" {
 		return 0, fmt.Errorf("empty amount")
 	}
@@ -251,6 +294,31 @@ func parseKESAmountToCents(raw string) (int64, error) {
 		return -int64(total), nil
 	}
 	return int64(total), nil
+}
+
+// validThousandsGrouping reports whether s (after an optional sign) is
+// digits with commas only as thousands separators before an optional
+// decimal part: "1,500", "-12,345.50" pass; "1,2,3", ",500", "500," do not.
+func validThousandsGrouping(s string) bool {
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
+	major, _, _ := strings.Cut(s, ".")
+	groups := strings.Split(major, ",")
+	if len(groups[0]) == 0 || len(groups[0]) > 3 {
+		return false
+	}
+	for _, g := range groups[1:] {
+		if len(g) != 3 {
+			return false
+		}
+	}
+	for _, g := range groups {
+		for _, r := range g {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // parseProviderAmount is the strict variant used for money-moving callbacks:

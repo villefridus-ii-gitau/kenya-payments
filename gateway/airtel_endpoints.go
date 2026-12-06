@@ -21,6 +21,10 @@ type AirtelTransactionStatus struct {
 
 // QueryTransaction retrieves the state of a collection or disbursement.
 func (a *AirtelMoney) QueryTransaction(ctx context.Context, msisdn, transactionID string) (*AirtelTransactionStatus, error) {
+	if err := a.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if strings.TrimSpace(transactionID) == "" {
 		return nil, fmt.Errorf("transaction ID is required")
 	}
@@ -76,6 +80,10 @@ type AirtelBalanceResponse struct {
 
 // QueryBalance reads a wallet balance from Airtel Money.
 func (a *AirtelMoney) QueryBalance(ctx context.Context, msisdn string) (*AirtelBalanceResponse, error) {
+	if err := a.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	phone, err := money.NormalizeKenyanMSISDN(msisdn)
 	if err != nil {
 		return nil, err
@@ -128,6 +136,10 @@ type AirtelRefundResponse struct {
 
 // Refund reverses an Airtel collection (the Airtel equivalent of a reversal).
 func (a *AirtelMoney) Refund(ctx context.Context, req AirtelRefundRequest) (*AirtelRefundResponse, error) {
+	if err := a.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if strings.TrimSpace(req.OriginalTransactionID) == "" {
 		return nil, fmt.Errorf("original transaction ID is required")
 	}
@@ -172,6 +184,10 @@ func NewAirtelReference() (string, error) { return uuid4() }
 
 // Reverse is an alias for Refund so Airtel satisfies reversal-oriented callers.
 func (a *AirtelMoney) Reverse(ctx context.Context, req AirtelRefundRequest) (*AirtelRefundResponse, error) {
+	if err := a.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	return a.Refund(ctx, req)
 }
 
@@ -195,6 +211,10 @@ type AirtelPayoutResponse struct {
 
 // Disburse performs an Airtel Money B2C payout.
 func (a *AirtelMoney) Disburse(ctx context.Context, req AirtelPayoutRequest) (*AirtelPayoutResponse, error) {
+	if err := a.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	phone, err := money.NormalizeKenyanMSISDN(req.MSISDN)
 	if err != nil {
 		return nil, err
@@ -234,5 +254,8 @@ func (a *AirtelMoney) ParseCallback(raw []byte) (*AirtelCallback, error) {
 
 // VerifyCallback validates the Airtel callback HMAC in constant time.
 func (a *AirtelMoney) VerifyCallback(raw []byte, signature string) bool {
+	if a == nil {
+		return false
+	}
 	return VerifyAirtelWebhookSignature(a.cfg.WebhookSecret, raw, signature)
 }

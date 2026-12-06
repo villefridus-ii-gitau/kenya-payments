@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -39,12 +40,23 @@ func NewAirtelMoney(cfg AirtelConfig) *AirtelMoney {
 
 func (a *AirtelMoney) Name() string { return "airtel_money_ke" }
 
+func (a *AirtelMoney) ready() error {
+	if a == nil {
+		return ErrGatewayNotConfigured
+	}
+	return nil
+}
+
 // getOAuthToken returns the configured static token or a cached OAuth token.
 // Airtel requires client credentials on the token exchange; both Basic auth and
 // X-Client-ID/X-Client-Secret headers are sent for provider compatibility.
 func (a *AirtelMoney) getOAuthToken(ctx context.Context) (string, error) {
-	if a.cfg.Token != "" {
-		return a.cfg.Token, nil
+	if err := a.ready(); err != nil {
+		return "", err
+	}
+	ctx = ctxOrBackground(ctx)
+	if token := strings.TrimSpace(a.cfg.Token); token != "" {
+		return token, nil
 	}
 	a.mu.Lock()
 	if a.cachedTok != "" && time.Now().Before(a.tokExpires) {
@@ -76,8 +88,11 @@ func (a *AirtelMoney) getOAuthToken(ctx context.Context) (string, error) {
 	}, &out); err != nil {
 		return "", err
 	}
-	if out.AccessToken == "" {
+	if strings.TrimSpace(out.AccessToken) == "" {
 		return "", fmt.Errorf("invalid Airtel OAuth response: missing access_token")
+	}
+	if out.ExpiresIn < 0 || out.ExpiresIn > math.MaxInt64/int64(time.Second) {
+		return "", fmt.Errorf("invalid Airtel OAuth response: invalid expires_in")
 	}
 	ttl := time.Duration(out.ExpiresIn) * time.Second
 	if ttl <= 60*time.Second {
@@ -109,6 +124,10 @@ func (a *AirtelMoney) do(ctx context.Context, method, path string, payload any, 
 // InitiateSTKPush (Airtel Money collection) sends an USSD prompt to the
 // subscriber. AmountKES is expressed in whole KES as in the Daraja adapter.
 func (a *AirtelMoney) InitiateSTKPush(ctx context.Context, req STKRequest) (*STKResponse, error) {
+	if err := a.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	msisdn, err := money.NormalizeKenyanMSISDN(req.MSISDN)
 	if err != nil {
 		return nil, err

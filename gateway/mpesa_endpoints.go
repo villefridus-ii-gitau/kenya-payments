@@ -39,6 +39,10 @@ type STKQueryResponse struct {
 // QuerySTKPush checks the state of an STK Push prompt using a freshly generated
 // Lipa na M-Pesa password for the current EAT timestamp.
 func (m *MpesaDaraja) QuerySTKPush(ctx context.Context, checkoutRequestID string) (*STKQueryResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if strings.TrimSpace(checkoutRequestID) == "" {
 		return nil, fmt.Errorf("checkout request ID is required")
 	}
@@ -92,6 +96,10 @@ type C2BRegisterResponse struct {
 
 // RegisterC2BURLs registers customer-pay-bill confirmation and validation URLs.
 func (m *MpesaDaraja) RegisterC2BURLs(ctx context.Context, req C2BRegisterRequest) (*C2BRegisterResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if req.ShortCode == "" || req.ConfirmationURL == "" {
 		return nil, fmt.Errorf("short code and confirmation URL are required")
 	}
@@ -150,6 +158,10 @@ type C2BSimulateResponse struct {
 
 // SimulateC2B injects a test C2B transaction (sandbox only).
 func (m *MpesaDaraja) SimulateC2B(ctx context.Context, req C2BSimulateRequest) (*C2BSimulateResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if req.AmountCents <= 0 {
 		return nil, fmt.Errorf("positive amount is required")
 	}
@@ -237,6 +249,10 @@ type B2BResponse struct {
 
 // SendB2B posts a business-to-business Daraja payment.
 func (m *MpesaDaraja) SendB2B(ctx context.Context, req B2BRequest) (*B2BResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if req.RecipientShortCode == "" || req.AmountCents <= 0 {
 		return nil, fmt.Errorf("recipient short code and positive amount are required")
 	}
@@ -304,6 +320,10 @@ type ReversalResponse struct {
 
 // Reverse initiates a full or partial M-Pesa reversal.
 func (m *MpesaDaraja) Reverse(ctx context.Context, req ReversalRequest) (*ReversalResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if strings.TrimSpace(req.TransactionID) == "" {
 		return nil, fmt.Errorf("transaction ID is required")
 	}
@@ -372,6 +392,10 @@ type TransactionStatusResponse struct {
 
 // TransactionStatus queries the state of an M-Pesa transaction.
 func (m *MpesaDaraja) TransactionStatus(ctx context.Context, req TransactionStatusRequest) (*TransactionStatusResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	req.TransactionID = strings.TrimSpace(req.TransactionID)
 	req.OriginalConversationID = strings.TrimSpace(req.OriginalConversationID)
 	if req.TransactionID == "" && req.OriginalConversationID == "" {
@@ -427,6 +451,10 @@ type AccountBalanceResponse struct {
 
 // AccountBalance queries the working account balance.
 func (m *MpesaDaraja) AccountBalance(ctx context.Context, req AccountBalanceRequest) (*AccountBalanceResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	token, err := m.getOAuthToken(ctx)
 	if err != nil {
 		return nil, err
@@ -461,6 +489,10 @@ func (m *MpesaDaraja) AccountBalance(ctx context.Context, req AccountBalanceRequ
 
 // do is the shared Daraja authenticated JSON call helper.
 func (m *MpesaDaraja) do(ctx context.Context, path string, payload any, token string, out any) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	ref, err := uuid4()
 	if err != nil {
 		return err

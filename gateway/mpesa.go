@@ -67,14 +67,38 @@ func NewMpesaDaraja(cfg MpesaConfig) *MpesaDaraja {
 
 func (m *MpesaDaraja) Name() string { return "mpesa_daraja" }
 
+// httpClient returns the configured client, or a default provider client
+// for zero-value adapters. A nil *http.Client used to panic inside the
+// token-refresh goroutine, which no caller recover() can catch.
+func (m *MpesaDaraja) httpClient() *http.Client {
+	if m != nil && m.client != nil {
+		return m.client
+	}
+	return newHTTPClient(15 * time.Second)
+}
+
+func (m *MpesaDaraja) ready() error {
+	if m == nil {
+		return ErrGatewayNotConfigured
+	}
+	return nil
+}
+
 // Password generates the Daraja Lipa na M-Pesa Online base64 password.
 func (m *MpesaDaraja) Password(ts time.Time) (password string, timestamp string) {
 	timestamp = ts.In(time.FixedZone("EAT", 3*3600)).Format("20060102150405")
+	if m == nil {
+		return "", timestamp
+	}
 	raw := m.cfg.ShortCode + m.cfg.Passkey + timestamp
 	return base64.StdEncoding.EncodeToString([]byte(raw)), timestamp
 }
 
 func (m *MpesaDaraja) getOAuthToken(ctx context.Context) (string, error) {
+	if err := m.ready(); err != nil {
+		return "", err
+	}
+	ctx = ctxOrBackground(ctx)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -121,11 +145,11 @@ func (m *MpesaDaraja) fetchOAuthToken(ctx context.Context) (string, time.Duratio
 	}
 	req.SetBasicAuth(m.cfg.ConsumerKey, m.cfg.ConsumerSecret)
 
-	resp, err := m.client.Do(req)
+	resp, err := m.httpClient().Do(req)
 	if err != nil {
 		return "", 0, err
 	}
-	defer resp.Body.Close()
+	defer closeBody(resp.Body)
 	raw, err := readProviderResponse(resp.Body)
 	if err != nil {
 		return "", 0, err
@@ -137,7 +161,7 @@ func (m *MpesaDaraja) fetchOAuthToken(ctx context.Context) (string, time.Duratio
 		AccessToken string      `json:"access_token"`
 		ExpiresIn   json.Number `json:"expires_in"`
 	}
-	if err := json.Unmarshal(raw, &out); err != nil || out.AccessToken == "" {
+	if err := json.Unmarshal(raw, &out); err != nil || strings.TrimSpace(out.AccessToken) == "" {
 		return "", 0, fmt.Errorf("invalid Daraja OAuth response")
 	}
 	var seconds int64
@@ -160,6 +184,10 @@ func (m *MpesaDaraja) fetchOAuthToken(ctx context.Context) (string, time.Duratio
 }
 
 func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STKResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if req.AmountKES <= 0 || req.AmountKES > money.MaxMpesaSingleTxCents/100 {
 		return nil, fmt.Errorf("invalid STK amount %v KES (allowed 1 to 250000)", req.AmountKES)
 	}
@@ -196,11 +224,11 @@ func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+tok)
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := m.client.Do(httpReq)
+	resp, err := m.httpClient().Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer closeBody(resp.Body)
 	raw, err := readProviderResponse(resp.Body)
 	if err != nil {
 		return nil, err
@@ -233,6 +261,10 @@ func (m *MpesaDaraja) InitiateSTKPush(ctx context.Context, req STKRequest) (*STK
 }
 
 func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if req.AmountKES <= 0 || req.AmountKES > money.MaxMpesaSingleTxCents/100 {
 		return nil, fmt.Errorf("invalid B2C amount %v KES (allowed 1 to 250000)", req.AmountKES)
 	}
@@ -272,11 +304,11 @@ func (m *MpesaDaraja) SendB2C(ctx context.Context, req B2CRequest) (*B2CResponse
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+tok)
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := m.client.Do(httpReq)
+	resp, err := m.httpClient().Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer closeBody(resp.Body)
 	raw, err := readProviderResponse(resp.Body)
 	if err != nil {
 		return nil, err

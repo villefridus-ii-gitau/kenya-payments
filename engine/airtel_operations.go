@@ -26,6 +26,10 @@ type AirtelConfirmation struct {
 // RefundAirtel submits an Airtel refund. An accepted refund remains pending
 // until ConfirmAirtelRefund receives a verified final result.
 func (e *Engine) RefundAirtel(ctx context.Context, req gateway.AirtelRefundRequest) (*store.PaymentIntent, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if err := e.requireProvider(e.caps.Refund); err != nil {
 		return nil, err
 	}
@@ -85,6 +89,10 @@ func (e *Engine) RefundAirtel(ctx context.Context, req gateway.AirtelRefundReque
 
 // ConfirmAirtelRefund replaces a pending reversal with a verified final result.
 func (e *Engine) ConfirmAirtelRefund(ctx context.Context, tenantID, operationID string, result AirtelConfirmation) (*store.ProviderOperation, bool, error) {
+	if err := e.ready(); err != nil {
+		return nil, false, err
+	}
+	ctx = ctxOrBackground(ctx)
 	ops, err := e.providerOperations()
 	if err != nil {
 		return nil, false, err
@@ -93,6 +101,9 @@ func (e *Engine) ConfirmAirtelRefund(ctx context.Context, tenantID, operationID 
 		op, err := ops.GetProviderOperation(ctx, strings.TrimSpace(tenantID), operationID)
 		if err != nil {
 			return nil, false, err
+		}
+		if op == nil {
+			return nil, false, store.ErrNotFound
 		}
 		if op.Kind != airtelRefund || result.ReferenceID == "" || !slices.Contains(op.References(), result.ReferenceID) {
 			return nil, false, store.ErrNotFound
@@ -113,10 +124,17 @@ func (e *Engine) ConfirmAirtelRefund(ctx context.Context, tenantID, operationID 
 
 // ConfirmAirtelPayout records a verified final payout result and its journal.
 func (e *Engine) ConfirmAirtelPayout(ctx context.Context, tenantID, payoutID string, result AirtelConfirmation) (*store.Payout, bool, error) {
+	if err := e.ready(); err != nil {
+		return nil, false, err
+	}
+	ctx = ctxOrBackground(ctx)
 	return updateWebhook(e, ctx, func(ctx context.Context) (*store.Payout, bool, error) {
 		payout, err := e.store.GetPayout(ctx, strings.TrimSpace(tenantID), payoutID)
 		if err != nil {
 			return nil, false, err
+		}
+		if payout == nil {
+			return nil, false, store.ErrNotFound
 		}
 		if payout.Rail != store.RailAirtelMoney || result.ReferenceID == "" ||
 			(result.ReferenceID != payout.ID && result.ReferenceID != payout.OriginatorConversationID && result.ReferenceID != payout.ExternalRef) {

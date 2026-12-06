@@ -9,6 +9,63 @@ import (
 	"time"
 )
 
+func TestNilAndZeroGatewayAdaptersNeverPanic(t *testing.T) {
+	ctx := context.Background()
+	var mp *MpesaDaraja
+	if _, err := mp.InitiateSTKPush(ctx, STKRequest{AmountKES: 100, MSISDN: "0712345678"}); err == nil {
+		t.Fatal("nil MpesaDaraja must error")
+	}
+	if _, err := mp.QuerySTKPush(ctx, "ws_1"); err == nil {
+		t.Fatal("nil MpesaDaraja query must error")
+	}
+	if _, ts := mp.Password(time.Now()); ts == "" {
+		t.Fatal("nil MpesaDaraja Password must still format the timestamp")
+	}
+	// Zero-value adapter used to panic inside the token-refresh goroutine
+	// (nil *http.Client); it must now return an error.
+	if _, err := (&MpesaDaraja{}).InitiateSTKPush(ctx, STKRequest{AmountKES: 100, MSISDN: "0712345678", PaymentID: "p1"}); err == nil {
+		t.Fatal("zero MpesaDaraja must error, not panic or succeed")
+	}
+	var ag *AirtelMoney
+	if _, err := ag.InitiateSTKPush(ctx, STKRequest{AmountKES: 100, MSISDN: "0712345678"}); err == nil {
+		t.Fatal("nil AirtelMoney must error")
+	}
+	if ag.VerifyCallback([]byte("x"), "sig") {
+		t.Fatal("nil AirtelMoney must not verify callbacks")
+	}
+	var cg *CardGateway
+	if _, err := cg.InitCheckout(ctx, CardCheckoutRequest{AmountCents: 100}); err == nil {
+		t.Fatal("nil CardGateway must error")
+	}
+	if name := cg.Name(); name != "card_gateway" {
+		t.Fatalf("nil CardGateway Name = %q", name)
+	}
+	var mock *MockGateway
+	if _, err := mock.InitiateSTKPush(ctx, STKRequest{}); err == nil {
+		t.Fatal("nil MockGateway must error")
+	}
+	var pe *ProviderError
+	if pe.Error() == "" {
+		t.Fatal("nil ProviderError.Error must be non-empty")
+	}
+	var verifier *PaystackWebhookVerifier
+	if verifier.Verify([]byte("x"), "sig", "", time.Now()) {
+		t.Fatal("nil Paystack verifier must reject")
+	}
+	// Nil contexts must not panic any adapter entry point.
+	mpesa := NewMpesaDaraja(MpesaConfig{BaseURL: "https://api.example.com", ConsumerKey: "k", ConsumerSecret: "s", ShortCode: "174379"})
+	if _, err := mpesa.InitiateSTKPush(nil, STKRequest{AmountKES: 0}); err == nil {
+		t.Fatal("invalid amount must still error with nil ctx")
+	}
+	if _, err := mpesa.QuerySTKPush(nil, " "); err == nil {
+		t.Fatal("blank checkout ID must error with nil ctx")
+	}
+	airtel := NewAirtelMoney(AirtelConfig{Token: "tok", BaseURL: "https://api.example.com"})
+	if _, err := airtel.InitiateSTKPush(nil, STKRequest{AmountKES: -1, MSISDN: "0712345678"}); err == nil {
+		t.Fatal("invalid Airtel amount must error with nil ctx")
+	}
+}
+
 func TestCallbackParsersRejectMalformedFinancialData(t *testing.T) {
 	if _, err := ParseC2BCallback([]byte(`{"TransID":"T1","TransAmount":"-100.00"}`)); err == nil {
 		t.Fatal("negative C2B amount must be rejected")

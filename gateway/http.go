@@ -43,6 +43,9 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 type providerTransport struct{ *http.Transport }
 
 func (t providerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil || t.Transport == nil {
+		return nil, fmt.Errorf("provider transport received no valid request")
+	}
 	if !validProviderURL(req.URL) {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -52,9 +55,20 @@ func (t providerTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return t.Transport.RoundTrip(req)
 }
 
+// closeBody closes a provider response body that may be nil when a custom
+// transport misbehaves; a nil Body must not panic a payment path.
+func closeBody(body io.ReadCloser) {
+	if body != nil {
+		_ = body.Close()
+	}
+}
+
 // readProviderResponse reads at most maxProviderResponseBytes+1 bytes so an
 // oversized provider response is rejected instead of exhausting memory.
 func readProviderResponse(body io.Reader) ([]byte, error) {
+	if body == nil {
+		return nil, fmt.Errorf("provider response has no body")
+	}
 	raw, err := io.ReadAll(io.LimitReader(body, maxProviderResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading provider response: %w", err)

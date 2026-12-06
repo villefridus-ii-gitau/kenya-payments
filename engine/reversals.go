@@ -18,6 +18,10 @@ var errAlreadyReversed = errors.New("payment already reversed")
 // ReversePayment reserves a full or partial M-Pesa reversal. On acceptance the
 // payment carries a pending operation ID until the provider confirms the result.
 func (e *Engine) ReversePayment(ctx context.Context, req gateway.ReversalRequest) (*store.PaymentIntent, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if err := e.requireProvider(e.caps.Reversal); err != nil {
 		return nil, err
 	}
@@ -119,6 +123,10 @@ func (e *Engine) reserveReversal(ctx context.Context, ops store.ProviderOperatio
 
 // HandleReversalResult applies a verified result using provider conversation IDs.
 func (e *Engine) HandleReversalResult(ctx context.Context, tenantID string, raw []byte) (*store.PaymentIntent, bool, error) {
+	if err := e.ready(); err != nil {
+		return nil, false, err
+	}
+	ctx = ctxOrBackground(ctx)
 	result, err := gateway.ParseReversalResult(raw)
 	if err != nil {
 		return nil, false, err
@@ -138,6 +146,9 @@ func (e *Engine) HandleReversalResult(ctx context.Context, tenantID string, raw 
 			return nil, replay, err
 		}
 		payment, err := e.store.GetPayment(ctx, op.TenantID, op.TargetID)
+		if err == nil && payment == nil {
+			err = store.ErrNotFound
+		}
 		return payment, replay, err
 	})
 }
@@ -146,6 +157,9 @@ func (e *Engine) bookReservedReversal(ctx context.Context, op *store.ProviderOpe
 	pi, err := e.store.GetPayment(ctx, op.TenantID, op.TargetID)
 	if err != nil {
 		return err
+	}
+	if pi == nil {
+		return store.ErrNotFound
 	}
 	if pi.PendingReversalID != op.ID || pi.Status != store.StatusSucceeded {
 		return ErrIdempotencyConflict

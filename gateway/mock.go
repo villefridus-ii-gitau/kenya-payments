@@ -24,6 +24,9 @@ func (m *MockGateway) next() int {
 }
 
 func (m *MockGateway) InitiateSTKPush(_ context.Context, req STKRequest) (*STKResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &STKResponse{
 		Provider:          "mpesa",
@@ -34,6 +37,9 @@ func (m *MockGateway) InitiateSTKPush(_ context.Context, req STKRequest) (*STKRe
 }
 
 func (m *MockGateway) SendB2C(_ context.Context, req B2CRequest) (*B2CResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &B2CResponse{
 		Provider:                 "mpesa_b2c",
@@ -59,6 +65,9 @@ func (m *MockGateway) QuerySTKPush(_ context.Context, checkoutRequestID string) 
 }
 
 func (m *MockGateway) RegisterC2BURLs(_ context.Context, _ C2BRegisterRequest) (*C2BRegisterResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &C2BRegisterResponse{
 		ConversationID: fmt.Sprintf("AG_C2B_%06d", n), OriginatorConversationID: fmt.Sprintf("OR_C2B_%06d", n),
@@ -67,6 +76,9 @@ func (m *MockGateway) RegisterC2BURLs(_ context.Context, _ C2BRegisterRequest) (
 }
 
 func (m *MockGateway) SimulateC2B(_ context.Context, req C2BSimulateRequest) (*C2BSimulateResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &C2BSimulateResponse{
 		ConversationID: fmt.Sprintf("AG_C2BSIM_%06d", n), OriginatorConversationID: fmt.Sprintf("OR_C2BSIM_%06d", n),
@@ -75,6 +87,9 @@ func (m *MockGateway) SimulateC2B(_ context.Context, req C2BSimulateRequest) (*C
 }
 
 func (m *MockGateway) SendB2B(_ context.Context, req B2BRequest) (*B2BResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &B2BResponse{
 		ConversationID: fmt.Sprintf("AG_B2B_%06d", n), OriginatorConversationID: req.OriginatorConversationID,
@@ -83,6 +98,9 @@ func (m *MockGateway) SendB2B(_ context.Context, req B2BRequest) (*B2BResponse, 
 }
 
 func (m *MockGateway) Reverse(_ context.Context, req ReversalRequest) (*ReversalResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &ReversalResponse{
 		ConversationID: fmt.Sprintf("AG_REV_%06d", n), OriginatorConversationID: fmt.Sprintf("OR_REV_%06d", n),
@@ -91,6 +109,9 @@ func (m *MockGateway) Reverse(_ context.Context, req ReversalRequest) (*Reversal
 }
 
 func (m *MockGateway) TransactionStatus(_ context.Context, req TransactionStatusRequest) (*TransactionStatusResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &TransactionStatusResponse{
 		ConversationID: fmt.Sprintf("AG_STS_%06d", n), OriginatorConversationID: fmt.Sprintf("OR_STS_%06d", n),
@@ -99,6 +120,9 @@ func (m *MockGateway) TransactionStatus(_ context.Context, req TransactionStatus
 }
 
 func (m *MockGateway) AccountBalance(_ context.Context, _ AccountBalanceRequest) (*AccountBalanceResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &AccountBalanceResponse{
 		ConversationID: fmt.Sprintf("AG_BAL_%06d", n), OriginatorConversationID: fmt.Sprintf("OR_BAL_%06d", n),
@@ -107,6 +131,9 @@ func (m *MockGateway) AccountBalance(_ context.Context, _ AccountBalanceRequest)
 }
 
 func (m *MockGateway) Disburse(_ context.Context, req AirtelPayoutRequest) (*AirtelPayoutResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	reference := req.PayoutID
 	if reference == "" {
 		reference = fmt.Sprintf("AIR-PAY-%06d", m.next())
@@ -115,6 +142,9 @@ func (m *MockGateway) Disburse(_ context.Context, req AirtelPayoutRequest) (*Air
 }
 
 func (m *MockGateway) Refund(_ context.Context, req AirtelRefundRequest) (*AirtelRefundResponse, error) {
+	if m == nil {
+		return nil, ErrGatewayNotConfigured
+	}
 	n := m.next()
 	return &AirtelRefundResponse{
 		TransactionID: req.OriginalTransactionID, ReferenceID: fmt.Sprintf("AIR-REF-%06d", n),

@@ -165,6 +165,10 @@ func NewWithCapabilities(st store.Store, led *ledger.Service, aud *audit.Logger,
 }
 
 func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*store.PaymentIntent, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	req.TenantID = strings.TrimSpace(req.TenantID)
 	if req.TenantID == "" || strings.TrimSpace(req.OrderReference) == "" {
 		return nil, fmt.Errorf("tenant_id and order_reference are required")
@@ -242,6 +246,10 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 }
 
 func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) (*store.PaymentIntent, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if err := e.requireProvider(e.card); err != nil {
 		return nil, err
 	}
@@ -310,7 +318,7 @@ func (e *Engine) completePaymentDispatch(ctx context.Context, pi *store.PaymentI
 			if err != nil {
 				return err
 			}
-			if current.Status != store.StatusCreated {
+			if current != nil && current.Status != store.StatusCreated {
 				current.CheckoutRequestID, current.MerchantRequestID = pi.CheckoutRequestID, pi.MerchantRequestID
 				current.CheckoutURL = pi.CheckoutURL
 				current.Provider, current.UpdatedAt = pi.Provider, time.Now().UTC()
@@ -331,6 +339,10 @@ func (e *Engine) completePaymentDispatch(ctx context.Context, pi *store.PaymentI
 // HandleMpesaSTKCallback settles or fails an STK PaymentIntent with replay deduplication
 // and posts balanced double-entry ledger entries once upon success.
 func (e *Engine) HandleMpesaSTKCallback(ctx context.Context, rawBody []byte) (*store.PaymentIntent, bool, error) {
+	if err := e.ready(); err != nil {
+		return nil, false, err
+	}
+	ctx = ctxOrBackground(ctx)
 	parsed, err := gateway.ParseSTKCallback(rawBody)
 	if err != nil {
 		return nil, false, err
@@ -485,6 +497,10 @@ func (e *Engine) applyToInvoice(ctx context.Context, pi *store.PaymentIntent) er
 }
 
 func (e *Engine) CreateInvoice(ctx context.Context, req CreateInvoiceRequest) (*store.Invoice, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	req.TenantID = strings.TrimSpace(req.TenantID)
 	if req.TenantID == "" || strings.TrimSpace(req.CustomerID) == "" || len(req.Lines) == 0 {
 		return nil, fmt.Errorf("tenant_id, customer_id, and invoice lines required")
@@ -565,6 +581,10 @@ func (e *Engine) CreateInvoice(ctx context.Context, req CreateInvoiceRequest) (*
 }
 
 func (e *Engine) RefundPayment(ctx context.Context, tenantID, paymentID, reason string) (*store.PaymentIntent, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	tenantID, paymentID = strings.TrimSpace(tenantID), strings.TrimSpace(paymentID)
 	if tenantID == "" || paymentID == "" {
 		return nil, fmt.Errorf("tenant_id and payment_id are required")
@@ -587,6 +607,9 @@ func (e *Engine) refundPayment(ctx context.Context, tenantID, paymentID, reason 
 	pi, err := e.store.GetPayment(ctx, tenantID, paymentID)
 	if err != nil {
 		return nil, err
+	}
+	if pi == nil { // a store returning (nil, nil) must not panic settlement
+		return nil, store.ErrNotFound
 	}
 	if pi.Status == store.StatusRefunded {
 		return pi, nil
@@ -633,6 +656,10 @@ func (e *Engine) refundPayment(ctx context.Context, tenantID, paymentID, reason 
 }
 
 func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*store.Payout, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if err := e.requireProvider(e.b2c); err != nil {
 		return nil, err
 	}
@@ -686,6 +713,10 @@ func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*sto
 
 // GetLedgerTrialBalance is a convenience accessor for verifying postings.
 func (e *Engine) GetLedgerTrialBalance(ctx context.Context, tenantID string) (*ledger.TrialBalance, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if e == nil || e.ledger == nil {
 		return nil, fmt.Errorf("ledger is not configured")
 	}
@@ -694,6 +725,10 @@ func (e *Engine) GetLedgerTrialBalance(ctx context.Context, tenantID string) (*l
 
 // GetAuditVerifier is a convenience accessor for verifying the audit chain.
 func (e *Engine) GetAuditVerifier(ctx context.Context, tenantID string) (*audit.ChainVerification, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if e == nil || e.audit == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}

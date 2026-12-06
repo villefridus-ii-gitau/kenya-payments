@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-payments/audit"
@@ -84,6 +85,9 @@ type PaymentHub struct {
 	Reconcile  *reconcile.Service
 	Engine     *engine.Engine
 	Production bool
+
+	closeOnce sync.Once
+	closeErr  error
 	// CardSecret verifies card gateway webhook HMACs. Empty disables the
 	// endpoint (fail closed) rather than accepting unsigned deliveries.
 	CardSecret string
@@ -149,8 +153,24 @@ func New(cfg Config) (*PaymentHub, error) {
 // NewContext constructs a hub using ctx for database startup and migrations.
 // A caller-supplied store remains the caller's responsibility if startup fails.
 func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// Typed-nil config pointers ((*gateway.MpesaConfig)(nil) and friends)
+	// are not == nil, so every cfg.Mpesa != nil check below would pass and
+	// Validate() would dereference a nil pointer. Normalize them away
+	// exactly like the provider/store fields further down.
+	if isNil(cfg.Mpesa) {
+		cfg.Mpesa = nil
+	}
+	if isNil(cfg.Airtel) {
+		cfg.Airtel = nil
+	}
+	if isNil(cfg.Card) {
+		cfg.Card = nil
 	}
 	if err := validateGatewayConfigs(cfg); err != nil {
 		return nil, err
@@ -386,12 +406,17 @@ func (h *PaymentHub) HandlePaystackCallback(ctx context.Context, tenantID string
 	return h.Engine.HandlePaystackCharge(ctx, tenantID, raw)
 }
 
+// Close releases the underlying store exactly once: deferred Close plus an
+// explicit Close (or a hand-built hub holding a typed-nil store) must not
+// double-close an arbitrary custom Store implementation.
 func (h *PaymentHub) Close() error {
 	if h == nil {
 		return nil
 	}
-	if h.Store != nil {
-		return h.Store.Close()
-	}
-	return nil
+	h.closeOnce.Do(func() {
+		if !isNil(h.Store) {
+			h.closeErr = h.Store.Close()
+		}
+	})
+	return h.closeErr
 }

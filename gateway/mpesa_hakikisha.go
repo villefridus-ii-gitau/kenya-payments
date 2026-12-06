@@ -64,6 +64,10 @@ type B2BHakikishaResponse struct {
 
 // B2CHakikisha looks up a customer's registered name for the provisioned shortcode.
 func (m *MpesaDaraja) B2CHakikisha(ctx context.Context, req B2CHakikishaRequest) (*B2CHakikishaResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if !validHakikishaIdentifier(m.cfg.B2CHakikishaShortCode) {
 		return nil, ErrHakikishaUnavailable
 	}
@@ -103,6 +107,10 @@ func (m *MpesaDaraja) B2CHakikisha(ctx context.Context, req B2CHakikishaRequest)
 
 // B2BHakikisha looks up the organization and tariff profile for a till or shortcode.
 func (m *MpesaDaraja) B2BHakikisha(ctx context.Context, req B2BHakikishaRequest) (*B2BHakikishaResponse, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if !m.cfg.EnableB2BHakikisha {
 		return nil, ErrHakikishaUnavailable
 	}
@@ -139,6 +147,10 @@ func validHakikishaIdentifier(s string) bool {
 }
 
 func (m *MpesaDaraja) doHakikisha(ctx context.Context, path string, payload, out any) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	token, err := m.getOAuthToken(ctx)
 	if err == nil {
 		err = m.do(ctx, path, payload, token, out)

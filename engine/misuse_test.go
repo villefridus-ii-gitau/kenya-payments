@@ -204,6 +204,47 @@ func TestAccessorsFailClosedWithoutServices(t *testing.T) {
 	}
 }
 
+func TestNilAndZeroEngineNeverPanic(t *testing.T) {
+	ctx := context.Background()
+	var e *Engine
+	validSTK := STKPushRequest{TenantID: "t", OrderReference: "o", Phone: "0712345678", AmountCents: 100000}
+	if _, err := e.InitiateSTKPush(ctx, validSTK); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("nil engine STKPush = %v, want ErrNotConfigured", err)
+	}
+	if _, err := e.CreateInvoice(ctx, CreateInvoiceRequest{}); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("nil engine CreateInvoice = %v", err)
+	}
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, []byte(`{}`)); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("nil engine callback = %v", err)
+	}
+	if _, err := e.QuerySTKPush(ctx, "t", "ws_1"); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("nil engine QuerySTKPush = %v", err)
+	}
+	if _, err := e.B2CHakikisha(ctx, gateway.B2CHakikishaRequest{TenantID: "t"}); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("nil engine Hakikisha = %v", err)
+	}
+	zero := &Engine{}
+	if _, err := zero.InitiateSTKPush(ctx, validSTK); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("zero engine STKPush = %v, want ErrNotConfigured", err)
+	}
+	if _, err := zero.InitiateCardCheckout(ctx, CardInitRequest{TenantID: "t", Email: "a@b.co", AmountCents: 1000}); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("zero engine card checkout = %v", err)
+	}
+	// Typed-nil pending error values must not panic.
+	var pending *OperationPendingError
+	if pending.Error() == "" || pending.Unwrap() != nil {
+		t.Fatal("nil OperationPendingError must be safe")
+	}
+	if !errors.Is(pending, ErrOperationPending) {
+		t.Fatal("nil OperationPendingError must.Is ErrOperationPending")
+	}
+	// Nil context on a properly built engine must not panic (normalized).
+	built := New(nil, nil, nil, nil, nil, nil)
+	if _, err := built.InitiateSTKPush(nil, validSTK); err != nil {
+		t.Fatalf("nil-ctx STKPush on built engine should succeed via mock: %v", err)
+	}
+}
+
 func TestTypedNilDependenciesFallBackToMocks(t *testing.T) {
 	ctx := context.Background()
 	e := New((*nosql.Store)(nil), nil, nil, (*gateway.MockGateway)(nil), nil, nil)

@@ -30,6 +30,10 @@ func (e *Engine) providerOperations() (store.ProviderOperationStore, error) {
 
 // GetProviderOperation returns a tenant's current B2B, reversal, or refund state.
 func (e *Engine) GetProviderOperation(ctx context.Context, tenantID, operationID string) (*store.ProviderOperation, error) {
+	if err := e.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	ops, err := e.providerOperations()
 	if err != nil {
 		return nil, err
@@ -70,7 +74,7 @@ func (e *Engine) reserveProviderOperation(ctx context.Context, ops store.Provide
 	err := e.update(ctx, func(ctx context.Context) error {
 		created = false
 		existing, err := ops.GetProviderOperation(ctx, op.TenantID, op.ID)
-		if err == nil {
+		if err == nil && existing != nil {
 			if existing.RequestHash != op.RequestHash {
 				return ErrIdempotencyConflict
 			}
@@ -97,7 +101,7 @@ func (e *Engine) reserveProviderOperation(ctx context.Context, ops store.Provide
 	if errors.Is(err, store.ErrAlreadyExists) {
 		// A concurrent reservation can become visible after the transaction exits.
 		existing, lookupErr := ops.GetProviderOperation(ctx, op.TenantID, op.ID)
-		if lookupErr == nil && existing.RequestHash == op.RequestHash {
+		if lookupErr == nil && existing != nil && existing.RequestHash == op.RequestHash {
 			return existing, false, nil
 		}
 		if lookupErr != nil && !errors.Is(lookupErr, store.ErrNotFound) {
@@ -117,6 +121,9 @@ func (e *Engine) acceptProviderOperation(ctx context.Context, ops store.Provider
 		current, err = ops.GetProviderOperation(ctx, op.TenantID, op.ID)
 		if err != nil {
 			return err
+		}
+		if current == nil {
+			return store.ErrNotFound
 		}
 		if current.Status != store.StatusCreated {
 			return nil // The result arrived before the initiation response.
@@ -154,6 +161,9 @@ func resolveProviderOperation(ctx context.Context, ops store.ProviderOperationSt
 		}
 		if err != nil {
 			return nil, err
+		}
+		if candidate == nil {
+			continue
 		}
 		if candidate.Kind != kind || candidate.TenantID != tenantID {
 			return nil, store.ErrNotFound

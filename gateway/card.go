@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,17 +40,31 @@ func NewCardGateway(cfg CardConfig) *CardGateway {
 	if cfg.Paystack && cfg.Endpoint == "" {
 		cfg.Endpoint = paystackInitializeURL
 	}
+	// Clone so later caller mutation of the config map cannot change this
+	// gateway's webhook keys (the Paystack verifier already clones).
+	cfg.PaystackWebhookKeys = maps.Clone(cfg.PaystackWebhookKeys)
 	return &CardGateway{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
 }
 
 func (c *CardGateway) Name() string {
-	if c.cfg.Paystack {
+	if c != nil && c.cfg.Paystack {
 		return "paystack"
 	}
 	return "card_gateway"
 }
 
+func (c *CardGateway) ready() error {
+	if c == nil || c.client == nil {
+		return ErrGatewayNotConfigured
+	}
+	return nil
+}
+
 func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest) (*CardCheckoutResponse, error) {
+	if err := c.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if req.AmountCents <= 0 || req.AmountCents > 25000000 {
 		return nil, fmt.Errorf("invalid card amount %d cents (allowed 1 to 25000000)", req.AmountCents)
 	}
@@ -85,7 +100,7 @@ func (c *CardGateway) InitCheckout(ctx context.Context, req CardCheckoutRequest)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer closeBody(resp.Body)
 	raw, err := readProviderResponse(resp.Body)
 	if err != nil {
 		return nil, err

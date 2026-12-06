@@ -19,7 +19,29 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency key already belongs to a different operation")
 	// ErrProviderUnavailable indicates the rail has no configured provider.
 	ErrProviderUnavailable = errors.New("payment provider is not configured")
+	// ErrNotConfigured indicates a method was called on a nil or
+	// zero-value Engine instead of one built by New/NewWithCapabilities.
+	ErrNotConfigured = errors.New("payment engine is not initialized")
 )
+
+// ready guards every exported method against nil/zero receivers: fields
+// like caps/store are dereferenced throughout, so an uninitialized engine
+// must fail with an error, never a panic.
+func (e *Engine) ready() error {
+	if e == nil || isNil(e.store) {
+		return ErrNotConfigured
+	}
+	return nil
+}
+
+// ctxOrBackground keeps a nil context (a common caller mistake) from
+// panicking in context.WithTimeout/WithoutCancel or database/sql.
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
 
 // OperationPendingError gives callers the identifier to reconcile after an
 // ambiguous dispatch. It matches ErrOperationPending with errors.Is.
@@ -29,6 +51,9 @@ type OperationPendingError struct {
 }
 
 func (e *OperationPendingError) Error() string {
+	if e == nil {
+		return ErrOperationPending.Error()
+	}
 	if e.Cause != nil {
 		return fmt.Sprintf("%s (id %s): %v", ErrOperationPending, e.OperationID, e.Cause)
 	}
@@ -36,9 +61,17 @@ func (e *OperationPendingError) Error() string {
 }
 
 func (e *OperationPendingError) Is(target error) bool { return target == ErrOperationPending }
-func (e *OperationPendingError) Unwrap() error        { return e.Cause }
+func (e *OperationPendingError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
 
 func (e *Engine) requireProvider(provider any) error {
+	if isNil(provider) {
+		return ErrProviderUnavailable
+	}
 	if _, mock := provider.(*gateway.MockGateway); e.caps.Production && mock {
 		return ErrProviderUnavailable
 	}

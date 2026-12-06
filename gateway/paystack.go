@@ -60,6 +60,9 @@ func NewPaystackWebhookVerifier(cfg CardConfig) *PaystackWebhookVerifier {
 // Verify authenticates the raw request body before decoding it. Timestamped
 // signatures use the configured key ID and a five-minute clock window.
 func (v *PaystackWebhookVerifier) Verify(raw []byte, signature, legacy string, now time.Time) bool {
+	if v == nil {
+		return false
+	}
 	if signature == "" && len(v.keys) == 0 {
 		return v.legacy != "" && verifyPaystackDigest(v.legacy, "", raw, legacy)
 	}
