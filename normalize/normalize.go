@@ -28,12 +28,18 @@ func Token(s string) string {
 // no match for financial identifiers.
 func Closest(raw string, candidates []string) string {
 	t := Token(raw)
-	if t == "" {
+	// Bound the quadratic DP: labels longer than this are never legitimate
+	// provider/rail/status names, and an unbounded token from a hostile
+	// query parameter would otherwise cost len(t)*len(candidate) work.
+	if t == "" || len(t) > 128 {
 		return ""
 	}
 	best, bestDist := "", 1<<30
 	for _, c := range candidates {
 		ct := Token(c)
+		if len(ct) > 128 {
+			continue
+		}
 		d := levenshtein(t, ct)
 		if d < bestDist {
 			best, bestDist = c, d
@@ -131,6 +137,52 @@ var providerFamily = map[string]string{
 // one of ProviderMpesa, ProviderAirtel, ProviderCard or ProviderBank. It
 // returns "" when the label is unknown; callers decide whether to fail closed
 // or to fall back to an exact match.
+// providerSuffixes lists the only remainders allowed after a provider key
+// token ("mpesa" + "daraja"). A bare prefix match classified garbage like
+// "bankrupt" and "cardinal" as the bank/card families.
+var providerSuffixes = map[string][]string{
+	"mpesa":     {"daraja", "stk", "c2b", "b2c", "b2b", "kenya", "ke", "express"},
+	"safaricom": {"mpesa", "daraja", "stk"},
+	"airtel":    {"money", "moneyke", "kenya", "ke", "stk"},
+	"card":      {"gateway", "checkout"},
+	"bank":      {"pesalink", "transfer"},
+	"pesalink":  {"card"},
+}
+
+var providerKeyFamily = map[string]string{
+	"mpesa": ProviderMpesa, "safaricom": ProviderMpesa,
+	"airtel": ProviderAirtel, "card": ProviderCard,
+	"bank": ProviderBank, "pesalink": ProviderBank,
+}
+
+// keyWithKnownSuffix reports whether t begins with key (or a small-typo
+// variant of it, e.g. "mpsea" for "mpesa") followed only by an allowed
+// suffix. This resolves "mpsea_daraja" to mpesa while rejecting
+// "mpesaxyz" and "bankrupt".
+func keyWithKnownSuffix(t, key string, suffixes []string) bool {
+	if len(t) < len(key) {
+		return false
+	}
+	prefix := t[:len(key)]
+	limit := 1
+	if len(key) >= 5 {
+		limit = 2
+	}
+	if levenshtein(prefix, key) > limit {
+		return false
+	}
+	remainder := t[len(key):]
+	if remainder == "" {
+		return true
+	}
+	for _, s := range suffixes {
+		if remainder == s {
+			return true
+		}
+	}
+	return false
+}
+
 func ProviderFamily(raw string) string {
 	t := Token(raw)
 	if t == "" {
@@ -139,13 +191,9 @@ func ProviderFamily(raw string) string {
 	if f, ok := providerFamily[t]; ok {
 		return f
 	}
-	for key, f := range map[string]string{
-		"mpesa": ProviderMpesa, "safaricom": ProviderMpesa,
-		"airtel": ProviderAirtel, "card": ProviderCard,
-		"bank": ProviderBank, "pesalink": ProviderBank,
-	} {
-		if strings.HasPrefix(t, key) {
-			return f
+	for _, key := range providerKeys {
+		if keyWithKnownSuffix(t, key, providerSuffixes[key]) {
+			return providerKeyFamily[key]
 		}
 	}
 	if c := Closest(t, providerKeys); c != "" {
@@ -158,6 +206,11 @@ func ProviderFamily(raw string) string {
 // Unknown labels still compare case-insensitively so custom providers keep
 // working, but a known family never fails to match another spelling of itself.
 func SameProvider(a, b string) bool {
+	// Two missing providers are not "the same provider": an absent label
+	// must never satisfy an equality gate.
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
 	if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
 		return true
 	}
@@ -180,15 +233,18 @@ func CanonicalRail(raw string) string {
 		return ""
 	}
 	switch {
-	case strings.HasPrefix(t, "airtel"):
+	case keyWithKnownSuffix(t, "airtel", providerSuffixes["airtel"]):
 		return "airtel_money"
 	case strings.Contains(t, "c2b") && (t == "c2b" || strings.HasPrefix(t, "mpesa") || strings.HasPrefix(t, "safaricom") || strings.HasPrefix(t, "stk")):
 		return "mpesa_c2b"
-	case strings.HasPrefix(t, "mpesa") || strings.HasPrefix(t, "safaricom") || strings.HasPrefix(t, "stk"):
+	case keyWithKnownSuffix(t, "mpesa", providerSuffixes["mpesa"]) ||
+		keyWithKnownSuffix(t, "safaricom", providerSuffixes["safaricom"]) ||
+		keyWithKnownSuffix(t, "stk", []string{"push"}):
 		return "mpesa_stk"
-	case strings.HasPrefix(t, "card"):
+	case keyWithKnownSuffix(t, "card", providerSuffixes["card"]):
 		return "card"
-	case strings.HasPrefix(t, "bank") || strings.HasPrefix(t, "pesalink"):
+	case keyWithKnownSuffix(t, "bank", providerSuffixes["bank"]) ||
+		keyWithKnownSuffix(t, "pesalink", providerSuffixes["pesalink"]):
 		return "bank_pesalink"
 	case t == "c2b":
 		return "mpesa_c2b"
@@ -212,9 +268,9 @@ var statusAliases = map[string]string{
 	"succeess": "succeeded", "succeded": "succeeded", "succes": "succeeded",
 	"completed": "succeeded", "complete": "succeeded", "paid": "succeeded",
 	"settled": "succeeded",
-	"failed": "failed", "failure": "failed", "error": "failed", "errored": "failed",
+	"failed":  "failed", "failure": "failed", "error": "failed", "errored": "failed",
 	"cancelled": "failed",
-	"canceled": "failed", "declined": "failed",
+	"canceled":  "failed", "declined": "failed",
 	"refunded": "refunded", "reversed": "reversed", "reversal": "reversed",
 	"void": "reversed", "voided": "reversed",
 }
@@ -253,6 +309,11 @@ func Category(raw string) string {
 		if strings.HasSuffix(c, "s") && t == strings.TrimSuffix(c, "s") {
 			return c
 		}
+	}
+	if len(t) < 4 {
+		// Distance-1 fuzzy matches on very short tokens are too loose:
+		// "al" must not silently widen to the "all" category.
+		return ""
 	}
 	return Closest(t, categories)
 }
