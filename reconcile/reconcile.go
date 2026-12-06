@@ -17,6 +17,9 @@ import (
 
 type StatementLine struct {
 	ExternalRef string `json:"external_ref"`
+	// Phone is accepted for compatibility with provider statement layouts
+	// but is not used for matching; reconciliation keys on ExternalRef,
+	// amount and currency only.
 	Phone       string `json:"phone,omitempty"`
 	AmountCents int64  `json:"amount_cents"`
 	Currency    string `json:"currency,omitempty"`
@@ -29,6 +32,18 @@ type Service struct {
 
 func NewService(st store.Store, aud *audit.Logger) *Service {
 	return &Service{store: st, audit: aud}
+}
+
+// maxStatementLines bounds a single reconciliation statement. The HTTP
+// body limit already bounds transport, but direct Go callers can pass an
+// arbitrarily large slice built from their own input files.
+const maxStatementLines = 100000
+
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 func (s *Service) Reconcile(ctx context.Context, tenantID, provider string, lines []StatementLine) (*store.ReconciliationReport, error) {
@@ -46,15 +61,19 @@ func (s *Service) Reconcile(ctx context.Context, tenantID, provider string, line
 		// persist a misleadingly authoritative report.
 		return nil, fmt.Errorf("statement must contain at least one line")
 	}
-	provider = strings.TrimSpace(provider)
-	canonicalProvider := ""
-	if provider != "" {
-		var err error
-		canonicalProvider, err = store.NormalizeProvider(provider)
-		if err != nil {
-			return nil, err
-		}
+	if len(lines) > maxStatementLines {
+		return nil, fmt.Errorf("statement has %d lines, maximum is %d", len(lines), maxStatementLines)
 	}
+	ctx = ctxOrBackground(ctx)
+	// The provider is mandatory: an empty or whitespace-only provider used
+	// to skip normalization and reconcile across every provider, so a
+	// mistyped request produced a mixed-provider report that looked
+	// authoritative. NormalizeProvider rejects empty/unknown values.
+	canonicalProvider, err := store.NormalizeProvider(strings.TrimSpace(provider))
+	if err != nil {
+		return nil, err
+	}
+	provider = canonicalProvider
 
 	payments, err := s.store.ListPayments(ctx, store.Filter{TenantID: tenantID, Status: store.StatusSucceeded})
 	if err != nil {
@@ -65,18 +84,23 @@ func (s *Service) Reconcile(ctx context.Context, tenantID, provider string, line
 		if p == nil {
 			continue
 		}
-		if canonicalProvider != "" && p.Provider != "" && !store.SameProvider(canonicalProvider, p.Provider) {
+		// A vault payment with no provider label cannot be attributed to
+		// this statement's provider. The previous exemption let it match
+		// any provider's lines, hiding real discrepancies.
+		if !store.SameProvider(canonicalProvider, p.Provider) {
 			continue
 		}
-		ref := p.ExternalRef
+		ref := strings.TrimSpace(p.ExternalRef)
 		if ref == "" {
-			ref = p.ID
+			ref = strings.TrimSpace(p.ID)
 		}
 		vaultByRef[ref] = append(vaultByRef[ref], p)
 	}
 
 	seen := map[string]bool{}
-	used := map[string]bool{}
+	// Key consumption by payment identity, not p.ID: two distinct payments
+	// that both have an empty ID must not consume each other.
+	used := map[*store.PaymentIntent]bool{}
 	var items []store.ReconciliationItem
 	var matched, mismatch, missingVault, missingStmt int
 
@@ -101,7 +125,7 @@ func (s *Service) Reconcile(ctx context.Context, tenantID, provider string, line
 		candidates := vaultByRef[ln.ExternalRef]
 		var found *store.PaymentIntent
 		for _, p := range candidates {
-			if !used[p.ID] {
+			if !used[p] {
 				found = p
 				break
 			}
@@ -113,7 +137,7 @@ func (s *Service) Reconcile(ctx context.Context, tenantID, provider string, line
 			})
 			continue
 		}
-		used[found.ID] = true
+		used[found] = true
 		if found.AmountCents != ln.AmountCents {
 			mismatch++
 			items = append(items, store.ReconciliationItem{
@@ -144,7 +168,7 @@ func (s *Service) Reconcile(ctx context.Context, tenantID, provider string, line
 	}
 	for ref, peers := range vaultByRef {
 		for _, p := range peers {
-			if !used[p.ID] {
+			if !used[p] {
 				missingStmt++
 				items = append(items, store.ReconciliationItem{
 					ExternalRef: ref, VaultCents: p.AmountCents, Status: "missing_in_statement",

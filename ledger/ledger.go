@@ -43,18 +43,42 @@ type Service struct {
 
 func NewService(st store.Store) *Service { return &Service{store: st} }
 
+// maxJournalLines bounds a single posting. Real journals are a handful of
+// lines; the cap stops a caller mistake from turning into an unbounded
+// validation/store operation.
+const maxJournalLines = 10000
+
 // PostJournal validates debits and credits by currency and saves an immutable journal.
 func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, memo string, lines []store.LedgerLine) (*store.JournalEntry, error) {
 	if s == nil || s.store == nil {
 		return nil, fmt.Errorf("ledger service is not configured")
 	}
-	if strings.TrimSpace(tenantID) == "" || len(lines) < 2 {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" || len(lines) < 2 {
 		return nil, fmt.Errorf("%w: tenant_id and at least 2 lines required", ErrUnbalancedJournal)
 	}
+	if len(lines) > maxJournalLines {
+		return nil, fmt.Errorf("%w: journal has %d lines, maximum is %d", ErrUnbalancedJournal, len(lines), maxJournalLines)
+	}
+	ctx = ctxOrBackground(ctx)
+	// Copy and canonicalize the caller's lines: the stored journal must not
+	// change when the caller later mutates its slice, and padded accounts
+	// or currencies must not fragment one account into several.
+	canonical := make([]store.LedgerLine, len(lines))
+	for i, l := range lines {
+		l.Account = strings.TrimSpace(l.Account)
+		cur, err := normalizeCurrency(l.Currency)
+		if err != nil {
+			return nil, err
+		}
+		l.Currency = cur
+		canonical[i] = l
+	}
+	lines = canonical
 	var sumD, sumC int64
 	netByCurrency := make(map[string]int64)
 	for _, l := range lines {
-		if strings.TrimSpace(l.Account) == "" || l.DebitCents < 0 || l.CreditCents < 0 || (l.DebitCents == 0) == (l.CreditCents == 0) {
+		if l.Account == "" || l.DebitCents < 0 || l.CreditCents < 0 || (l.DebitCents == 0) == (l.CreditCents == 0) {
 			return nil, fmt.Errorf("%w: invalid line %+v", ErrUnbalancedJournal, l)
 		}
 		if l.DebitCents > math.MaxInt64-sumD || l.CreditCents > math.MaxInt64-sumC {
@@ -62,7 +86,7 @@ func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, mem
 		}
 		sumD += l.DebitCents
 		sumC += l.CreditCents
-		netByCurrency[ledgerCurrency(l.Currency)] += l.DebitCents - l.CreditCents
+		netByCurrency[l.Currency] += l.DebitCents - l.CreditCents
 	}
 	if sumD == 0 || sumD != sumC {
 		return nil, fmt.Errorf("%w: debits=%d credits=%d", ErrUnbalancedJournal, sumD, sumC)
@@ -79,13 +103,13 @@ func (s *Service) PostJournal(ctx context.Context, tenantID, refType, refID, mem
 	entry := &store.JournalEntry{
 		ID:            "jr_" + hex.EncodeToString(b),
 		TenantID:      tenantID,
-		ReferenceType: refType,
-		ReferenceID:   refID,
+		ReferenceType: strings.TrimSpace(refType),
+		ReferenceID:   strings.TrimSpace(refID),
 		Lines:         lines,
 		TotalDebits:   sumD,
 		TotalCredits:  sumC,
 		PostedAt:      time.Now().UTC(),
-		Memo:          memo,
+		Memo:          strings.TrimSpace(memo),
 	}
 	if err := s.store.SaveJournal(ctx, entry); err != nil {
 		return nil, err
@@ -100,7 +124,7 @@ func (s *Service) GetAccountBalance(ctx context.Context, tenantID, account, curr
 		return nil, err
 	}
 	for _, a := range tb.Accounts {
-		if strings.EqualFold(a.Account, account) {
+		if strings.EqualFold(a.Account, strings.TrimSpace(account)) {
 			cp := a
 			cp.Exists = true
 			return &cp, nil
@@ -116,22 +140,52 @@ func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string
 	if s == nil || s.store == nil {
 		return nil, fmt.Errorf("ledger service is not configured")
 	}
-	currency = ledgerCurrency(currency)
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		// An empty filter means "all tenants" in the stores. A trial
+		// balance merging every tenant's journals into one set of totals
+		// would be a fabricated financial statement.
+		return nil, fmt.Errorf("tenant_id is required for trial balance")
+	}
+	currency, err := normalizeCurrency(currency)
+	if err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	entries, err := s.store.ListJournals(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
 	}
+	// Aggregate case-insensitively: legacy postings written directly via
+	// SaveJournal may carry "Cash" and "cash" for one account, and a
+	// case-sensitive map would report two accounts and let
+	// GetAccountBalance silently return only one variant's balance.
 	agg := map[string]*AccountBalance{}
 	var totD, totC int64
 	for _, j := range entries {
+		if j == nil {
+			return nil, fmt.Errorf("store returned a nil journal entry")
+		}
 		for _, l := range j.Lines {
-			if ledgerCurrency(l.Currency) != currency {
+			if l.DebitCents < 0 || l.CreditCents < 0 || (l.DebitCents > 0 && l.CreditCents > 0) {
+				// Journals written directly via SaveJournal bypass
+				// PostJournal validation; aggregating them would
+				// produce plausible-looking but fabricated totals.
+				return nil, fmt.Errorf("store returned an invalid journal line %+v", l)
+			}
+			lineCurrency, err := normalizeCurrency(l.Currency)
+			if err != nil {
+				return nil, err
+			}
+			if lineCurrency != currency {
 				continue
 			}
-			ab, ok := agg[l.Account]
+			account := strings.TrimSpace(l.Account)
+			key := strings.ToLower(account)
+			ab, ok := agg[key]
 			if !ok {
-				ab = &AccountBalance{Account: l.Account, Currency: strings.ToUpper(currency)}
-				agg[l.Account] = ab
+				ab = &AccountBalance{Account: account, Currency: currency}
+				agg[key] = ab
 			}
 			if l.DebitCents > math.MaxInt64-ab.DebitsCents || l.CreditCents > math.MaxInt64-ab.CreditsCents ||
 				l.DebitCents > math.MaxInt64-totD || l.CreditCents > math.MaxInt64-totC {
@@ -159,10 +213,31 @@ func (s *Service) GetTrialBalance(ctx context.Context, tenantID, currency string
 	}, nil
 }
 
-func ledgerCurrency(currency string) string {
-	currency = strings.TrimSpace(currency)
+// normalizeCurrency upper-cases and validates a currency code. An empty
+// value defaults to KES (the library's settlement currency); anything that
+// is not a three-letter code ("XXX" is a real code, "K ES" and "KES1" are
+// not) is rejected instead of silently forming its own money bucket.
+func normalizeCurrency(currency string) (string, error) {
+	currency = strings.ToUpper(strings.TrimSpace(currency))
 	if currency == "" {
-		return "KES"
+		return "KES", nil
 	}
-	return strings.ToUpper(currency)
+	if len(currency) != 3 {
+		return "", fmt.Errorf("invalid currency %q: expected a three-letter code such as KES", currency)
+	}
+	for _, r := range currency {
+		if r < 'A' || r > 'Z' {
+			return "", fmt.Errorf("invalid currency %q: expected a three-letter code such as KES", currency)
+		}
+	}
+	return currency, nil
+}
+
+// ctxOrBackground keeps a nil context (a common caller mistake) from
+// panicking inside database/sql, which rejects nil contexts.
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }

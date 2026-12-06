@@ -57,6 +57,71 @@ func TestJournalRejectsCrossCurrencyImbalance(t *testing.T) {
 	}
 }
 
+func TestMisuseEmptyTenantAndBadCurrencyRejected(t *testing.T) {
+	ctx := context.Background()
+	svc := ledger.NewService(nosql.NewMemoryStore())
+	// Seed another tenant so an (incorrect) all-tenant aggregation would
+	// visibly merge its money into the result.
+	if _, err := svc.PostJournal(ctx, "victim", "test", "j1", "", []store.LedgerLine{
+		{Account: "a", Currency: "KES", DebitCents: 500},
+		{Account: "b", Currency: "KES", CreditCents: 500},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GetTrialBalance(ctx, "", "KES"); err == nil {
+		t.Fatal("empty tenant trial balance must be rejected, not aggregate all tenants")
+	}
+	if _, err := svc.GetTrialBalance(ctx, "  ", "KES"); err == nil {
+		t.Fatal("whitespace tenant trial balance must be rejected")
+	}
+	if _, err := svc.GetAccountBalance(ctx, "", "a", "KES"); err == nil {
+		t.Fatal("empty tenant balance must be rejected")
+	}
+	for _, bad := range []string{"XXX1", "K ES", "KE", "K€S"} {
+		if _, err := svc.GetTrialBalance(ctx, "victim", bad); err == nil {
+			t.Fatalf("currency %q must be rejected", bad)
+		}
+	}
+	if _, err := svc.PostJournal(ctx, "victim", "test", "bad-cur", "", []store.LedgerLine{
+		{Account: "a", Currency: "KE S", DebitCents: 100},
+		{Account: "b", Currency: "KE S", CreditCents: 100},
+	}); err == nil {
+		t.Fatal("journal with malformed currency must be rejected")
+	}
+	// Padded tenant is stored trimmed, so it is visible under the plain name.
+	if _, err := svc.PostJournal(ctx, " victim ", "test", "j2", "", []store.LedgerLine{
+		{Account: " a ", Currency: "KES", DebitCents: 100},
+		{Account: "b", Currency: "KES", CreditCents: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ab, err := svc.GetAccountBalance(ctx, "victim", " A ", "KES")
+	if err != nil || ab.DebitsCents != 600 {
+		t.Fatalf("padded tenant/account must canonicalize: %+v err=%v", ab, err)
+	}
+}
+
+func TestMisusePostJournalCopiesCallerLines(t *testing.T) {
+	ctx := context.Background()
+	svc := ledger.NewService(nosql.NewMemoryStore())
+	lines := []store.LedgerLine{
+		{Account: "a", Currency: "KES", DebitCents: 100},
+		{Account: "b", Currency: "KES", CreditCents: 100},
+	}
+	je, err := svc.PostJournal(ctx, "t", "test", "j1", "", lines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines[0].DebitCents = 999999
+	if je.Lines[0].DebitCents != 100 || je.TotalDebits != 100 {
+		t.Fatalf("returned journal aliases caller slice: %+v", je.Lines[0])
+	}
+	tb, err := svc.GetTrialBalance(nil, "t", "KES") // nil ctx must not panic
+	if err != nil || tb.TotalDebits != 100 {
+		t.Fatalf("nil-context trial balance = %+v err=%v", tb, err)
+	}
+}
+
 func TestJournalOverflowIsRejected(t *testing.T) {
 	st := nosql.NewMemoryStore()
 	defer st.Close()
