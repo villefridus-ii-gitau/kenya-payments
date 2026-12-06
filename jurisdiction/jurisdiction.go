@@ -97,6 +97,9 @@ func (a adapter) Validate(amountMinor int64, rail string, dailyUsedMinor int64) 
 		return nil
 	}
 	want := canonicalRailToken(rail)
+	if want == "" {
+		return fmt.Errorf("%w: country=%s rail=%s", ErrRailNotAllowed, a.code, rail)
+	}
 	for _, allowed := range a.limits.AllowedRails {
 		if canonicalRailToken(allowed) == want {
 			return nil
@@ -137,14 +140,39 @@ func isNilAdapter(a Adapter) bool {
 // NewAdapter creates an adapter with explicit limits.
 func NewAdapter(code Code, limits Limits) (Adapter, error) {
 	code = canonicalCode(code)
-	if code == "" || limits.MaxSingleMinor <= 0 || limits.DailyMinor <= 0 {
-		return nil, errors.New("jurisdiction code and positive limits are required")
+	if !validAlpha2(code) || limits.MaxSingleMinor <= 0 || limits.DailyMinor <= 0 {
+		return nil, errors.New("jurisdiction code (ISO alpha-2) and positive limits are required")
 	}
 	if limits.MaxSingleMinor > limits.DailyMinor {
 		return nil, errors.New("single-transfer limit cannot exceed daily limit")
 	}
-	limits.AllowedRails = append([]string(nil), limits.AllowedRails...)
+	// An empty AllowedRails list used to silently allow every rail,
+	// including an empty one. Failing closed here forces the caller to
+	// state the policy explicitly.
+	if len(limits.AllowedRails) == 0 {
+		return nil, errors.New("at least one allowed rail is required")
+	}
+	rails := make([]string, 0, len(limits.AllowedRails))
+	for _, rail := range limits.AllowedRails {
+		if canonicalRailToken(rail) == "" {
+			return nil, fmt.Errorf("allowed rail %q is empty or invalid", rail)
+		}
+		rails = append(rails, rail)
+	}
+	limits.AllowedRails = rails
 	return adapter{code: code, limits: limits}, nil
+}
+
+func validAlpha2(code Code) bool {
+	if len(code) != 2 {
+		return false
+	}
+	for _, r := range string(code) {
+		if r < 'A' || r > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // Registry resolves adapters by country code.
@@ -159,10 +187,13 @@ func (r *Registry) Register(a Adapter) error {
 	if r == nil {
 		return errors.New("jurisdiction registry is not initialized")
 	}
-	if isNilAdapter(a) || canonicalCode(a.Code()) == "" {
+	if isNilAdapter(a) {
 		return errors.New("adapter and code are required")
 	}
-	code := canonicalCode(a.Code())
+	code := canonicalCode(a.Code()) // consulted once: checked == stored
+	if code == "" {
+		return errors.New("adapter and code are required")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.adapters == nil { // zero-value Registry{} instead of NewRegistry()

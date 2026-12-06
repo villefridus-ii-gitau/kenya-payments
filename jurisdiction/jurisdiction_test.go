@@ -46,7 +46,7 @@ func TestRegistryRejectsInvalidAdapters(t *testing.T) {
 	if err := r.Register(nil); err == nil {
 		t.Fatal("nil adapter accepted")
 	}
-	a, err := NewAdapter("KE", Limits{MaxSingleMinor: 1, DailyMinor: 1})
+	a, err := NewAdapter("KE", Limits{MaxSingleMinor: 1, DailyMinor: 1, AllowedRails: []string{"MPESA"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestRegistryRejectsInvalidAdapters(t *testing.T) {
 	if _, err := NewAdapter("KE", Limits{MaxSingleMinor: 10, DailyMinor: 5}); err == nil {
 		t.Fatal("inverted limits accepted")
 	}
-	if _, err := NewAdapter("", Limits{MaxSingleMinor: 1, DailyMinor: 1}); err == nil {
+	if _, err := NewAdapter("", Limits{MaxSingleMinor: 1, DailyMinor: 1, AllowedRails: []string{"MPESA"}}); err == nil {
 		t.Fatal("empty code accepted")
 	}
 }

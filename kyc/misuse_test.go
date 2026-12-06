@@ -25,6 +25,45 @@ func TestMisuseUnknownLevelsNeverSatisfy(t *testing.T) {
 	}
 }
 
+func TestMisuseValidZeroNowAndStatusCasing(t *testing.T) {
+	expired := Check{
+		SubjectID: "s", Level: LevelEnhanced, Status: StatusApproved,
+		ExpiresAt: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
+	}
+	if expired.Valid(time.Time{}, LevelBasic) {
+		t.Fatal("zero now must not approve an expired check")
+	}
+	lower := Check{SubjectID: " s ", Level: LevelBasic, Status: " approved "}
+	if !lower.Valid(time.Now(), LevelBasic) {
+		t.Fatal("provider-cased approved status with padded subject should be valid")
+	}
+	blank := Check{SubjectID: " ", Level: LevelEnhanced, Status: StatusApproved}
+	if blank.Valid(time.Now(), LevelBasic) {
+		t.Fatal("whitespace subject must not be valid")
+	}
+}
+
+func TestMisuseUnknownProviderDoesNotPoisonValidCheck(t *testing.T) {
+	r := NewRegistry()
+	_ = r.Register(fakeProvider{name: "smile-id"})
+	now := time.Now()
+	checks := []Check{
+		{TenantID: "gck", SubjectID: "s", Provider: "defunct-vendor", Level: LevelBasic, Status: StatusDeclined},
+		{TenantID: "gck", SubjectID: "s", Provider: "smile-id", Level: LevelEnhanced, Status: StatusApproved},
+	}
+	if ok, reason := r.Verify(now, "gck", "s", LevelStandard, checks); !ok {
+		t.Fatalf("stale unknown-provider check poisoned a valid verification: %s", reason)
+	}
+	// But when the only otherwise-valid check is from an unknown provider,
+	// the reason stays UNKNOWN_PROVIDER (fail closed, accurate reason).
+	onlyUnknown := []Check{
+		{TenantID: "gck", SubjectID: "s", Provider: "defunct-vendor", Level: LevelEnhanced, Status: StatusApproved},
+	}
+	if ok, reason := r.Verify(now, "gck", "s", LevelBasic, onlyUnknown); ok || reason != "UNKNOWN_PROVIDER" {
+		t.Fatalf("only-unknown-provider check = %t %s, want UNKNOWN_PROVIDER", ok, reason)
+	}
+}
+
 func TestMisuseParseLevelSpellings(t *testing.T) {
 	for raw, want := range map[string]Level{
 		"none": LevelNone, " Tier-1 ": LevelBasic, "tier 1": LevelBasic,

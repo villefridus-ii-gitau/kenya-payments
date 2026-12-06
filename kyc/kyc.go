@@ -107,12 +107,19 @@ type Check struct {
 }
 
 // Valid reports whether the check is an unexpired approval at or above min.
+// Status comparison is case/whitespace tolerant ("approved" from a provider
+// payload counts); a zero `now` with a set expiry fails closed rather than
+// approving every expired check.
 func (c Check) Valid(now time.Time, min Level) bool {
-	if c.Status != StatusApproved || c.SubjectID == "" || !c.Level.Satisfies(min) {
+	if !strings.EqualFold(strings.TrimSpace(string(c.Status)), string(StatusApproved)) ||
+		strings.TrimSpace(c.SubjectID) == "" || !c.Level.Satisfies(min) {
 		return false
 	}
 	if c.ExpiresAt.IsZero() {
 		return true
+	}
+	if now.IsZero() {
+		return false
 	}
 	return now.Before(c.ExpiresAt)
 }
@@ -157,17 +164,21 @@ func (r *Registry) Register(provider Provider) error {
 	if r == nil {
 		return errors.New("KYC registry is not initialized")
 	}
-	if isNilProvider(provider) || providerKey(provider.Name()) == "" {
+	name := ""
+	if !isNilProvider(provider) {
+		name = provider.Name() // consulted once: checked name == stored key
+	}
+	key := providerKey(name)
+	if key == "" {
 		return errors.New("provider and name are required")
 	}
-	key := providerKey(provider.Name())
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.providers == nil { // zero-value Registry{} instead of NewRegistry()
 		r.providers = make(map[string]Provider)
 	}
 	if _, exists := r.providers[key]; exists {
-		return fmt.Errorf("KYC provider %q already registered", provider.Name())
+		return fmt.Errorf("KYC provider %q already registered", name)
 	}
 	r.providers[key] = provider
 	return nil
@@ -197,18 +208,29 @@ func (r *Registry) Verify(now time.Time, tenantID, subjectID string, required Le
 		return false, "MISSING_IDENTITY"
 	}
 	best := LevelNone
+	sawUnknownEligible := false
 	for _, check := range checks {
 		if check.TenantID != tenantID || check.SubjectID != subjectID {
 			continue
 		}
 		if _, err := r.Get(check.Provider); err != nil {
-			return false, "UNKNOWN_PROVIDER"
+			// An unknown provider only poisons verification when its
+			// check would otherwise have counted. Previously any stale
+			// or expired check naming an unregistered provider failed
+			// the whole verification beside a valid known-provider one.
+			if check.Valid(now, required) {
+				sawUnknownEligible = true
+			}
+			continue
 		}
 		if check.Valid(now, required) && check.Level > best {
 			best = check.Level
 		}
 	}
 	if !best.Satisfies(required) {
+		if sawUnknownEligible {
+			return false, "UNKNOWN_PROVIDER"
+		}
 		return false, "KYC_LEVEL_INSUFFICIENT"
 	}
 	return true, ""

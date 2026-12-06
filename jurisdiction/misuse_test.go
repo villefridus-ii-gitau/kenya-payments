@@ -37,10 +37,10 @@ func TestMisuseCountrySpellingsResolve(t *testing.T) {
 			t.Fatalf("Get(%q) should resolve: %v", code, err)
 		}
 	}
-	if _, err := NewAdapter("  ", Limits{MaxSingleMinor: 1, DailyMinor: 1}); err == nil {
+	if _, err := NewAdapter("  ", Limits{MaxSingleMinor: 1, DailyMinor: 1, AllowedRails: []string{"MPESA"}}); err == nil {
 		t.Fatal("whitespace-only country code must be rejected")
 	}
-	a, err := NewAdapter(" kenya ", Limits{MaxSingleMinor: 1, DailyMinor: 1})
+	a, err := NewAdapter(" kenya ", Limits{MaxSingleMinor: 1, DailyMinor: 1, AllowedRails: []string{"MPESA"}})
 	if err != nil || a.Code() != KE {
 		t.Fatalf("NewAdapter should canonicalize code, got %v %v", a.Code(), err)
 	}
@@ -60,8 +60,29 @@ func TestMisuseRailSpellingsMatchAllowedRails(t *testing.T) {
 	}
 }
 
+func TestMisuseAdapterRequiresExplicitRailsAndAlpha2Code(t *testing.T) {
+	if _, err := NewAdapter("KE", Limits{MaxSingleMinor: 1, DailyMinor: 1}); err == nil {
+		t.Fatal("adapter with no allowed rails must be rejected (previously allowed every rail)")
+	}
+	if _, err := NewAdapter("KE", Limits{MaxSingleMinor: 1, DailyMinor: 1, AllowedRails: []string{" "}}); err == nil {
+		t.Fatal("blank allowed rail must be rejected")
+	}
+	for _, code := range []Code{"K1", "TOOLONG", "K"} {
+		if _, err := NewAdapter(code, Limits{MaxSingleMinor: 1, DailyMinor: 1, AllowedRails: []string{"MPESA"}}); err == nil {
+			t.Fatalf("code %q must be rejected as non-alpha-2", code)
+		}
+	}
+	a, _ := NewAdapter("KE", Limits{MaxSingleMinor: 10, DailyMinor: 10, AllowedRails: []string{"MPESA"}})
+	if err := a.Validate(1, "", 0); !errors.Is(err, ErrRailNotAllowed) {
+		t.Fatalf("empty rail must not validate, got %v", err)
+	}
+	if err := a.Validate(1, "  ", 0); !errors.Is(err, ErrRailNotAllowed) {
+		t.Fatalf("whitespace rail must not validate, got %v", err)
+	}
+}
+
 func TestMisuseZeroValueAndNilRegistriesDoNotPanic(t *testing.T) {
-	a, _ := NewAdapter(KE, Limits{MaxSingleMinor: 1, DailyMinor: 1})
+	a, _ := NewAdapter(KE, Limits{MaxSingleMinor: 1, DailyMinor: 1, AllowedRails: []string{"MPESA"}})
 	var zero Registry
 	if err := zero.Register(a); err != nil {
 		t.Fatalf("zero-value registry should accept registration: %v", err)
