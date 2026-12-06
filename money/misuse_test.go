@@ -53,6 +53,40 @@ func TestOverflowSafeVATAndSplit(t *testing.T) {
 	}
 }
 
+func TestFormatCurrencyCanonicalization(t *testing.T) {
+	if got := Format(100, "  "); got != "KES 1.00" {
+		t.Fatalf("whitespace currency = %q, want KES fallback", got)
+	}
+	if got := Format(100, " kes "); got != "KES 1.00" {
+		t.Fatalf("padded lowercase currency = %q", got)
+	}
+	if got := Format(100, "us\nd"); got != "KES 1.00" {
+		t.Fatalf("control-char currency = %q, want KES fallback", got)
+	}
+	if got := Format(100, "USD"); got != "USD 1.00" {
+		t.Fatalf("valid currency = %q", got)
+	}
+}
+
+func TestMSISDNInternationalFormsAndPlusPlacement(t *testing.T) {
+	for raw, want := range map[string]string{
+		"+254 (0)712345678": "254712345678",
+		"00254712345678":    "254712345678",
+		"0712\t345\t678":    "254712345678",
+		"2540712345678":     "254712345678",
+	} {
+		got, err := NormalizeKenyanMSISDN(raw)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeKenyanMSISDN(%q) = %q, %v want %q", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"++254712345678", "254+712345678", "0712345678+", strings.Repeat("7", 5000)} {
+		if _, err := NormalizeKenyanMSISDN(raw); !errors.Is(err, ErrInvalidKenyanPhone) {
+			t.Fatalf("NormalizeKenyanMSISDN(%q...) must be rejected, got %v", raw[:min(12, len(raw))], err)
+		}
+	}
+}
+
 func TestMSISDNRejectsUnicodeDigitsAndAcceptsCommonSeparators(t *testing.T) {
 	if _, err := NormalizeKenyanMSISDN("2547٧١٢٣"); !errors.Is(err, ErrInvalidKenyanPhone) {
 		t.Fatalf("unicode digits must be rejected, got %v", err)

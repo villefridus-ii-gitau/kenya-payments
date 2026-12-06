@@ -71,8 +71,13 @@ func ToMajor(cents int64) float64 {
 }
 
 // Format formats cents as "KES 1,500.50" style string ("KES 1500.50").
+// The currency is trimmed and upper-cased; anything that is not a
+// three-letter code (whitespace-only, padded, embedded newlines or other
+// control characters, overlong strings) falls back to KES instead of
+// being emitted verbatim into logs or headers.
 func Format(cents int64, currency string) string {
-	if currency == "" {
+	currency = strings.ToUpper(strings.TrimSpace(currency))
+	if !validCurrencyCode(currency) {
 		currency = "KES"
 	}
 	sign := ""
@@ -83,7 +88,19 @@ func Format(cents int64, currency string) string {
 		// every int64 (including the smallest one) formats correctly.
 		abs = uint64(-(cents + 1)) + 1
 	}
-	return fmt.Sprintf("%s %s%d.%02d", strings.ToUpper(currency), sign, abs/100, abs%100)
+	return fmt.Sprintf("%s %s%d.%02d", currency, sign, abs/100, abs%100)
+}
+
+func validCurrencyCode(code string) bool {
+	if len(code) != 3 {
+		return false
+	}
+	for _, r := range code {
+		if r < 'A' || r > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateMpesaAmount enforces positive integer cents within CBK/Safaricom M-Pesa limits (KES 1 - 250,000).
@@ -95,17 +112,31 @@ func ValidateMpesaAmount(cents int64) error {
 }
 
 // NormalizeKenyanMSISDN converts 07xx, 01xx, 7xx, 1xx, +254xx into Daraja MSISDN "254XXXXXXXXX".
+// The international forms 00254xx and +254 (0)7xx (with the trunk zero in
+// parentheses) are also accepted. A single leading '+' is allowed; '+'
+// anywhere else is an error.
 func NormalizeKenyanMSISDN(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", fmt.Errorf("%w: empty input", ErrInvalidKenyanPhone)
 	}
+	if len(trimmed) > 64 {
+		// Reject before consuming the whole string, and never echo an
+		// unbounded input back in the error.
+		return "", fmt.Errorf("%w: %q...", ErrInvalidKenyanPhone, trimmed[:48])
+	}
 	var digits strings.Builder
+	plusSeen := false
 	for _, r := range trimmed {
 		switch {
 		case r >= '0' && r <= '9':
 			digits.WriteRune(r)
-		case r == '+' || r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
+		case r == '+':
+			if plusSeen || digits.Len() > 0 {
+				return "", fmt.Errorf("%w: misplaced '+' in %q", ErrInvalidKenyanPhone, raw)
+			}
+			plusSeen = true
+		case r == ' ' || r == '\t' || r == '-' || r == '(' || r == ')' || r == '.':
 			continue
 		default:
 			// Unicode digits (Arabic-Indic, fullwidth, ...) have multi-byte
@@ -120,6 +151,11 @@ func NormalizeKenyanMSISDN(raw string) (string, error) {
 	switch {
 	case strings.HasPrefix(d, "254") && len(d) == 12:
 		msisdn = d
+	case strings.HasPrefix(d, "2540") && len(d) == 13:
+		// "+254 (0)712..." trunk-zero form.
+		msisdn = "254" + d[4:]
+	case strings.HasPrefix(d, "00254") && len(d) == 14:
+		msisdn = d[2:]
 	case strings.HasPrefix(d, "0") && len(d) == 10:
 		msisdn = "254" + d[1:]
 	case (strings.HasPrefix(d, "7") || strings.HasPrefix(d, "1")) && len(d) == 9:
@@ -134,6 +170,9 @@ func NormalizeKenyanMSISDN(raw string) (string, error) {
 }
 
 // CalculateKenyaVAT applies Kenya's 16% standard VAT unless exempt (e.g. qualified healthcare/medical services).
+// A non-positive subtotal is returned VAT-free and unchanged (this helper
+// has no error return); ValidateMpesaAmount is the gatekeeper that rejects
+// such amounts for real payments.
 func CalculateKenyaVAT(subtotalCents int64, exempt bool) (vatCents int64, totalCents int64) {
 	if exempt || subtotalCents <= 0 {
 		return 0, subtotalCents
@@ -149,6 +188,9 @@ func CalculateKenyaVAT(subtotalCents int64, exempt bool) (vatCents int64, totalC
 }
 
 // SplitAmount divides totalCents into platformFeeCents (feeBps/10000) and beneficiaryCents so sums always reconcile to the cent.
+// Out-of-range inputs are clamped (feeBps <= 0 -> no fee, feeBps >= 10000
+// -> all fee, non-positive totals pass through), which keeps the
+// fee+beneficiary == total invariant for every input.
 func SplitAmount(totalCents int64, feeBps int) (platformFeeCents int64, beneficiaryCents int64) {
 	if feeBps <= 0 || totalCents <= 0 {
 		return 0, totalCents
