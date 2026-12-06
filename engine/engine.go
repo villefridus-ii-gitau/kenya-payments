@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"strings"
@@ -170,7 +171,11 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 	}
 	ctx = ctxOrBackground(ctx)
 	req.TenantID = strings.TrimSpace(req.TenantID)
-	if req.TenantID == "" || strings.TrimSpace(req.OrderReference) == "" {
+	req.OrderReference = strings.TrimSpace(req.OrderReference)
+	req.InvoiceID = strings.TrimSpace(req.InvoiceID)
+	req.BeneficiaryAccount = strings.TrimSpace(req.BeneficiaryAccount)
+	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+	if req.TenantID == "" || req.OrderReference == "" {
 		return nil, fmt.Errorf("tenant_id and order_reference are required")
 	}
 	if err := validateFeeBps(req.PlatformFeeBps); err != nil {
@@ -215,7 +220,7 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 		OrderReference: req.OrderReference, InvoiceID: req.InvoiceID,
 		Rail: rail, Currency: "KES", AmountCents: req.AmountCents, PlatformFeeBps: req.PlatformFeeBps,
 		PlatformFeeCents: fee, BeneficiaryCents: ben, BeneficiaryAccount: req.BeneficiaryAccount,
-		CustomerPhone: msisdn, Status: store.StatusCreated, CreatedAt: now, UpdatedAt: now, Metadata: req.Metadata,
+		CustomerPhone: msisdn, Status: store.StatusCreated, CreatedAt: now, UpdatedAt: now, Metadata: maps.Clone(req.Metadata),
 	}
 	if rail == store.RailAirtelMoney {
 		pi.Provider = "airtel_money_ke"
@@ -233,15 +238,18 @@ func (e *Engine) InitiateSTKPush(ctx context.Context, req STKPushRequest) (*stor
 		return nil, e.dispatchError(pi.ID, pi.IdempotencyKey != "", err)
 	}
 	if res == nil || strings.TrimSpace(res.CheckoutRequestID) == "" {
-		return nil, fmt.Errorf("provider returned no checkout request ID")
+		err := fmt.Errorf("provider returned no checkout request ID")
+		e.failReservedPayment(ctx, pi, err.Error())
+		return nil, err
 	}
-	pi.Provider = res.Provider
+	pi.Provider = strings.TrimSpace(res.Provider)
 	if rail == store.RailAirtelMoney {
 		// The mock adapter reports "mpesa"; tag from the resolved rail so an
 		// Airtel payment is never reconciled as an M-Pesa payment.
 		pi.Provider = "airtel_money_ke"
 	}
-	pi.CheckoutRequestID, pi.MerchantRequestID = res.CheckoutRequestID, res.MerchantRequestID
+	pi.CheckoutRequestID = strings.TrimSpace(res.CheckoutRequestID)
+	pi.MerchantRequestID = strings.TrimSpace(res.MerchantRequestID)
 	return e.completePaymentDispatch(ctx, pi, "payment.stk.initiated")
 }
 
@@ -258,8 +266,19 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 	}
 	req.TenantID = strings.TrimSpace(req.TenantID)
 	req.Email = strings.TrimSpace(req.Email)
-	if req.TenantID == "" || !strings.Contains(req.Email, "@") || req.AmountCents <= 0 {
+	req.OrderReference = strings.TrimSpace(req.OrderReference)
+	req.InvoiceID = strings.TrimSpace(req.InvoiceID)
+	req.BeneficiaryAccount = strings.TrimSpace(req.BeneficiaryAccount)
+	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+	req.CallbackURL = strings.TrimSpace(req.CallbackURL)
+	if req.TenantID == "" || !validateEmailAddress(req.Email) || req.AmountCents <= 0 {
 		return nil, fmt.Errorf("tenant_id, a valid email, and positive amount_cents are required")
+	}
+	if req.AmountCents > money.MaxMpesaSingleTxCents {
+		return nil, fmt.Errorf("amount_cents exceeds the maximum of %d", money.MaxMpesaSingleTxCents)
+	}
+	if req.CallbackURL != "" && !validCallbackURL(req.CallbackURL) {
+		return nil, fmt.Errorf("callback_url must be an HTTPS URL (or HTTP on a loopback host)")
 	}
 	if err := validateFeeBps(req.PlatformFeeBps); err != nil {
 		return nil, err
@@ -267,6 +286,14 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 	cur := strings.ToUpper(strings.TrimSpace(req.Currency))
 	if cur == "" {
 		cur = "KES"
+	}
+	if len(cur) != 3 {
+		return nil, fmt.Errorf("currency %q must be a three-letter code such as KES", req.Currency)
+	}
+	for _, r := range cur {
+		if r < 'A' || r > 'Z' {
+			return nil, fmt.Errorf("currency %q must be a three-letter code such as KES", req.Currency)
+		}
 	}
 	payID, err := randID("pay")
 	if err != nil {
@@ -300,9 +327,13 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 		return nil, e.dispatchError(pi.ID, pi.IdempotencyKey != "", err)
 	}
 	if res == nil || strings.TrimSpace(res.Reference) == "" {
-		return nil, fmt.Errorf("provider returned no card checkout reference")
+		err := fmt.Errorf("provider returned no card checkout reference")
+		e.failReservedPayment(ctx, pi, err.Error())
+		return nil, err
 	}
-	pi.Provider, pi.CheckoutURL, pi.CheckoutRequestID = res.Provider, res.CheckoutURL, res.Reference
+	pi.Provider = strings.TrimSpace(res.Provider)
+	pi.CheckoutURL = strings.TrimSpace(res.CheckoutURL)
+	pi.CheckoutRequestID = strings.TrimSpace(res.Reference)
 	return e.completePaymentDispatch(ctx, pi, "payment.card.initiated")
 }
 
@@ -519,8 +550,22 @@ func (e *Engine) CreateInvoice(ctx context.Context, req CreateInvoiceRequest) (*
 	}
 	ctx = ctxOrBackground(ctx)
 	req.TenantID = strings.TrimSpace(req.TenantID)
-	if req.TenantID == "" || strings.TrimSpace(req.CustomerID) == "" || len(req.Lines) == 0 {
+	req.CustomerID = strings.TrimSpace(req.CustomerID)
+	req.CustomerName = strings.TrimSpace(req.CustomerName)
+	req.InvoiceNumber = strings.TrimSpace(req.InvoiceNumber)
+	req.CustomerKRAPIN = strings.TrimSpace(req.CustomerKRAPIN)
+	req.SupplierKRAPIN = strings.TrimSpace(req.SupplierKRAPIN)
+	if req.TenantID == "" || req.CustomerID == "" || len(req.Lines) == 0 {
 		return nil, fmt.Errorf("tenant_id, customer_id, and invoice lines required")
+	}
+	if len(req.Lines) > 10000 {
+		return nil, fmt.Errorf("invoice has %d lines, maximum is 10000", len(req.Lines))
+	}
+	if req.CustomerKRAPIN != "" && !validKRAPIN(req.CustomerKRAPIN) {
+		return nil, fmt.Errorf("customer_kra_pin %q is not a valid KRA PIN", req.CustomerKRAPIN)
+	}
+	if req.SupplierKRAPIN != "" && !validKRAPIN(req.SupplierKRAPIN) {
+		return nil, fmt.Errorf("supplier_kra_pin %q is not a valid KRA PIN", req.SupplierKRAPIN)
 	}
 	if req.DueInDays < 0 || req.DueInDays > 3650 {
 		return nil, fmt.Errorf("due_in_days must be between 0 and 3650")
@@ -603,8 +648,15 @@ func (e *Engine) RefundPayment(ctx context.Context, tenantID, paymentID, reason 
 	}
 	ctx = ctxOrBackground(ctx)
 	tenantID, paymentID = strings.TrimSpace(tenantID), strings.TrimSpace(paymentID)
+	reason = strings.TrimSpace(reason)
 	if tenantID == "" || paymentID == "" {
 		return nil, fmt.Errorf("tenant_id and payment_id are required")
+	}
+	if reason == "" {
+		return nil, fmt.Errorf("reason is required for a refund")
+	}
+	if len(reason) > 500 {
+		return nil, fmt.Errorf("reason must be at most 500 characters")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -684,6 +736,9 @@ func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*sto
 		return nil, err
 	}
 	req.TenantID, req.RecipientID = strings.TrimSpace(req.TenantID), strings.TrimSpace(req.RecipientID)
+	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+	req.RecipientName = strings.TrimSpace(req.RecipientName)
+	req.SourceAccount = strings.TrimSpace(req.SourceAccount)
 	if req.TenantID == "" || req.RecipientID == "" {
 		return nil, fmt.Errorf("tenant_id and recipient_id required")
 	}
@@ -721,9 +776,11 @@ func (e *Engine) InitiateB2CPayout(ctx context.Context, req PayoutRequest) (*sto
 		return nil, e.dispatchError(po.ID, true, err)
 	}
 	if res == nil {
-		return nil, fmt.Errorf("provider returned no payout response")
+		err := fmt.Errorf("provider returned no payout response")
+		e.failReservedPayout(ctx, po, err.Error())
+		return nil, err
 	}
-	po.Provider, po.ExternalRef = res.Provider, res.ConversationID
+	po.Provider, po.ExternalRef = strings.TrimSpace(res.Provider), strings.TrimSpace(res.ConversationID)
 	po.OriginatorConversationID = firstNonBlank(res.OriginatorConversationID, payoutID)
 	return e.completePayoutDispatch(ctx, po, res.Status, "payout.b2c.sent")
 }

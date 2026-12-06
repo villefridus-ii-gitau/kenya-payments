@@ -39,6 +39,18 @@ func (e *Engine) RefundAirtel(ctx context.Context, req gateway.AirtelRefundReque
 	if req.TenantID == "" || req.OriginalTransactionID == "" {
 		return nil, fmt.Errorf("tenant_id and original_transaction_id are required")
 	}
+	if req.AmountCents < 0 {
+		return nil, fmt.Errorf("amount_cents cannot be negative")
+	}
+	if strings.TrimSpace(req.MSISDN) != "" {
+		// Validate before reserving: a locally detectable phone error
+		// used to strand the operation in Created forever.
+		phone, err := money.NormalizeKenyanMSISDN(req.MSISDN)
+		if err != nil {
+			return nil, err
+		}
+		req.MSISDN = phone
+	}
 	if err := e.requireIdempotencyKey(req.IdempotencyKey); err != nil {
 		return nil, err
 	}

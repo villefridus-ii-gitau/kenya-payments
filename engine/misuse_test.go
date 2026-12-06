@@ -13,6 +13,8 @@ import (
 	"github.com/villefridus-ii-gitau/kenya-payments/money"
 	"github.com/villefridus-ii-gitau/kenya-payments/store"
 	"github.com/villefridus-ii-gitau/kenya-payments/store/nosql"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-payments/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-payments/store/sql/drivers"
 )
 
 func TestEngineRejectsMisusedRequests(t *testing.T) {
@@ -345,6 +347,116 @@ func TestAirtelCallbackRequiresAmountAndRecognizedStatus(t *testing.T) {
 	settled, _, err := e.HandleAirtelCallback(ctx, "t", cbFor(pi, "AT-OK", map[string]any{"status": "SUCCESSFUL", "amount": "1500.00"}))
 	if err != nil || settled.Status != store.StatusSucceeded {
 		t.Fatalf("valid Airtel callback: %+v err=%v", settled, err)
+	}
+}
+
+func TestCardCheckoutValidatesBeforeReservation(t *testing.T) {
+	ctx := context.Background()
+	e := New(nosql.NewMemoryStore(), nil, nil, nil, nil, nil)
+	base := CardInitRequest{
+		TenantID: "t", OrderReference: "ORD-1", Email: "buyer@example.com", AmountCents: 100000, IdempotencyKey: "card-key-1",
+	}
+	bads := []CardInitRequest{
+		{Email: "@", TenantID: "t", AmountCents: 100000},
+		{Email: "a@b", TenantID: "t", AmountCents: 100000},
+		{Email: "a b@c.com", TenantID: "t", AmountCents: 100000},
+		{Email: "a@@b.com", TenantID: "t", AmountCents: 100000},
+		{Email: "buyer@example.com", TenantID: "t", AmountCents: 25000100},
+		{Email: "buyer@example.com", TenantID: "t", AmountCents: 100000, Currency: "KESX"},
+		{Email: "buyer@example.com", TenantID: "t", AmountCents: 100000, CallbackURL: "http://evil.example.com/cb"},
+		{Email: "buyer@example.com", TenantID: "t", AmountCents: 100000, CallbackURL: "javascript:alert(1)"},
+	}
+	for i, bad := range bads {
+		bad.OrderReference = base.OrderReference
+		bad.IdempotencyKey = "card-key-bad"
+		if _, err := e.InitiateCardCheckout(ctx, bad); err == nil {
+			t.Fatalf("bad card request %d (%+v) must be rejected", i, bad)
+		}
+	}
+	list, err := e.store.ListPayments(ctx, store.Filter{TenantID: "t"})
+	if err != nil || len(list) != 0 {
+		t.Fatalf("rejected card requests must not create payments: %d err=%v", len(list), err)
+	}
+	if _, err := e.InitiateCardCheckout(ctx, base); err != nil {
+		t.Fatalf("valid card request rejected: %v", err)
+	}
+}
+
+func TestB2BAndAirtelRefundValidateBeforeReserving(t *testing.T) {
+	ctx := context.Background()
+	e := New(nosql.NewMemoryStore(), nil, nil, nil, nil, nil)
+	_, err := e.InitiateB2B(ctx, gateway.B2BRequest{
+		TenantID: "t", RecipientShortCode: "600000", AmountCents: 100000, CommandID: "BusinessPaymen",
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid B2B command_id") {
+		t.Fatalf("typo B2B command err = %v", err)
+	}
+	if errors.Is(err, ErrOperationPending) {
+		t.Fatal("locally detectable B2B error must not be pending")
+	}
+	_, err = e.RefundAirtel(ctx, gateway.AirtelRefundRequest{
+		TenantID: "t", OriginalTransactionID: "AT1", MSISDN: "123", AmountCents: 1000,
+	})
+	if !errors.Is(err, money.ErrInvalidKenyanPhone) {
+		t.Fatalf("invalid Airtel refund MSISDN err = %v, want phone validation before reserve", err)
+	}
+}
+
+func TestRefundRequiresReason(t *testing.T) {
+	ctx := context.Background()
+	e := New(nosql.NewMemoryStore(), nil, nil, nil, nil, nil)
+	pi, err := e.InitiateSTKPush(ctx, STKPushRequest{TenantID: "t", OrderReference: "ORD-R", Phone: "0712345678", AmountCents: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+		"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{
+			{"Name": "Amount", "Value": 1000}, {"Name": "MpesaReceiptNumber", "Value": "R-RF"},
+		}},
+	}}})
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RefundPayment(ctx, "t", pi.ID, "  "); err == nil {
+		t.Fatal("refund without a reason must be rejected")
+	}
+	got, _ := e.store.GetPayment(ctx, "t", pi.ID)
+	if got.Status != store.StatusSucceeded {
+		t.Fatalf("rejected refund changed state to %s", got.Status)
+	}
+}
+
+type blankSTKProvider struct{}
+
+func (blankSTKProvider) Name() string { return "blank" }
+func (blankSTKProvider) InitiateSTKPush(context.Context, gateway.STKRequest) (*gateway.STKResponse, error) {
+	return &gateway.STKResponse{Provider: "blank", CheckoutRequestID: " "}, nil
+}
+
+func TestBlankProviderIDTerminalizesReservation(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlstore.Open(sqlstore.DialectSQLite, ":memory:", sqlstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e := New(st, nil, nil, blankSTKProvider{}, nil, nil)
+	req := STKPushRequest{
+		TenantID: "t", OrderReference: "ORD-BLANK", Phone: "0712345678", AmountCents: 100000, IdempotencyKey: "blank-key",
+	}
+	if _, err := e.InitiateSTKPush(ctx, req); err == nil {
+		t.Fatal("blank checkout ID must error")
+	}
+	got, err := st.GetPaymentByIdempotencyKey(ctx, "t", "blank-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != store.StatusFailed {
+		t.Fatalf("blank provider response must terminally fail the reservation, got %s", got.Status)
 	}
 }
 

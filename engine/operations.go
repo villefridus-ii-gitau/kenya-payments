@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -95,6 +97,102 @@ func (e *Engine) primaryStore() store.Store {
 func (e *Engine) reserver() store.OperationReserver {
 	reserver, _ := e.primaryStore().(store.OperationReserver)
 	return reserver
+}
+
+// failReservedPayment terminally fails a payment whose dispatch produced a
+// definite local failure (for example a blank provider checkout ID) after
+// an idempotency reservation was taken. Without this the reservation stays
+// in Created forever and every corrected retry hits ErrIdempotencyConflict
+// or a pending error instead of re-dispatching.
+func (e *Engine) failReservedPayment(ctx context.Context, pi *store.PaymentIntent, reason string) {
+	if pi == nil || pi.IdempotencyKey == "" || e.reserver() == nil {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctxOrBackground(ctx)), 10*time.Second)
+	defer cancel()
+	_ = e.update(dctx, func(ctx context.Context) error {
+		pi.Status = store.StatusFailed
+		pi.FailureReason = reason
+		pi.UpdatedAt = time.Now().UTC()
+		return e.store.SavePayment(ctx, pi)
+	})
+}
+
+// failReservedPayout is failReservedPayment for B2C/Airtel payouts.
+func (e *Engine) failReservedPayout(ctx context.Context, po *store.Payout, reason string) {
+	if po == nil || po.IdempotencyKey == "" || e.reserver() == nil {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctxOrBackground(ctx)), 10*time.Second)
+	defer cancel()
+	_ = e.update(dctx, func(ctx context.Context) error {
+		po.Status = store.StatusFailed
+		po.Reason = reason
+		return e.store.SavePayout(ctx, po)
+	})
+}
+
+// validateEmailAddress is intentionally stricter than "contains an @":
+// exactly one @, a non-empty local part, and a dotted domain.
+func validateEmailAddress(email string) bool {
+	if len(email) == 0 || len(email) > 254 || strings.ContainsAny(email, " \t\r\n") {
+		return false
+	}
+	local, domain, found := strings.Cut(email, "@")
+	if !found || local == "" || strings.Contains(domain, "@") {
+		return false
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, l := range labels {
+		if l == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// validCallbackURL requires an HTTPS URL, or HTTP on a loopback host for
+// local development. Provider callback URLs are fetched by third parties,
+// so javascript:/data:/plain-http-to-the-internet values are rejected
+// before any provider dispatch.
+func validCallbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+// validKRAPIN reports whether s has the KRA PIN shape (letter, nine
+// digits, letter). Empty is handled by callers as "not provided".
+func validKRAPIN(s string) bool {
+	if len(s) != 11 {
+		return false
+	}
+	isLetter := func(r byte) bool { return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') }
+	if !isLetter(s[0]) || !isLetter(s[10]) {
+		return false
+	}
+	for i := 1; i < 10; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) dispatchError(id string, reserved bool, err error) error {

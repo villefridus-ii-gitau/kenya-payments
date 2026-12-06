@@ -164,7 +164,11 @@ func (e *Engine) HandleC2BCallback(ctx context.Context, tenantID string, raw []b
 }
 
 func (e *Engine) handleC2BCallback(ctx context.Context, tenantID string, cb *gateway.C2BCallback) (*store.PaymentIntent, bool, error) {
+	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
+		if e.caps.Production {
+			return nil, false, fmt.Errorf("tenant_id is required for C2B callbacks in production")
+		}
 		tenantID = "default"
 	}
 	eventKey := "mpesa_c2b::" + cb.TransactionID
@@ -189,7 +193,10 @@ func (e *Engine) handleC2BCallback(ctx context.Context, tenantID string, cb *gat
 		if err != nil {
 			return nil, false, err
 		}
-		phone, _ := money.NormalizeKenyanMSISDN(cb.MSISDN)
+		phone, phoneErr := money.NormalizeKenyanMSISDN(cb.MSISDN)
+		if cb.MSISDN != "" && phoneErr != nil {
+			return nil, false, fmt.Errorf("invalid MSISDN in C2B callback: %w", phoneErr)
+		}
 		now := time.Now().UTC()
 		pi = &store.PaymentIntent{
 			ID: payID, TenantID: tenantID, OrderReference: firstNonBlank(cb.BillRefNumber, cb.InvoiceNumber, cb.TransactionID),
@@ -226,7 +233,11 @@ func (e *Engine) HandleB2CResult(ctx context.Context, tenantID string, raw []byt
 }
 
 func (e *Engine) handleB2CResult(ctx context.Context, tenantID string, result *gateway.ResultCallback) (*store.Payout, bool, error) {
+	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
+		if e.caps.Production {
+			return nil, false, fmt.Errorf("tenant_id is required for B2C results in production")
+		}
 		tenantID = "default"
 	}
 	eventKey := "mpesa_b2c_result::" + firstNonBlank(result.OriginatorConversationID, result.ConversationID, result.TransactionID)
@@ -304,6 +315,11 @@ func (e *Engine) InitiateB2B(ctx context.Context, req gateway.B2BRequest) (*gate
 	if err := validateWholeShillings(req.AmountCents); err != nil {
 		return nil, err
 	}
+	b2bCmd, err := validateB2BCommandID(req.CommandID)
+	if err != nil {
+		return nil, err
+	}
+	req.CommandID = b2bCmd
 	key := firstNonBlank(req.IdempotencyKey, req.OriginatorConversationID)
 	if err := e.requireIdempotencyKey(key); err != nil {
 		return nil, err
@@ -376,7 +392,13 @@ func (e *Engine) HandleB2BResult(ctx context.Context, tenantID string, raw []byt
 	if err != nil {
 		return nil, false, err
 	}
-	tenantID = firstNonBlank(strings.TrimSpace(tenantID), "default")
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		if e.caps.Production {
+			return nil, false, fmt.Errorf("tenant_id is required for B2B results in production")
+		}
+		tenantID = "default"
+	}
 	return updateWebhook(e, ctx, func(ctx context.Context) (*store.ProviderOperation, bool, error) {
 		op, err := resolveProviderOperation(ctx, ops, tenantID, darajaB2B, result)
 		if err != nil {
@@ -468,6 +490,9 @@ func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPay
 	if err != nil {
 		return nil, err
 	}
+	req.MSISDN = phone // the provider must receive the normalized number, not the caller's spelling
+	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+	req.SourceAccount = strings.TrimSpace(req.SourceAccount)
 	req.PayoutID = strings.TrimSpace(req.PayoutID)
 	if req.PayoutID == "" {
 		req.PayoutID, err = randID("po")
@@ -493,9 +518,11 @@ func (e *Engine) InitiateAirtelPayout(ctx context.Context, req gateway.AirtelPay
 		return nil, e.dispatchError(po.ID, true, err)
 	}
 	if res == nil {
-		return nil, fmt.Errorf("provider returned no payout response")
+		err := fmt.Errorf("provider returned no payout response")
+		e.failReservedPayout(ctx, po, err.Error())
+		return nil, err
 	}
-	po.ExternalRef = res.TransactionID
+	po.ExternalRef = strings.TrimSpace(res.TransactionID)
 	return e.completePayoutDispatch(ctx, po, res.Status, "airtel.payout.sent")
 }
 
@@ -515,7 +542,11 @@ func (e *Engine) HandleAirtelCallback(ctx context.Context, tenantID string, raw 
 }
 
 func (e *Engine) handleAirtelCallback(ctx context.Context, tenantID string, cb *gateway.AirtelCallback) (*store.PaymentIntent, bool, error) {
+	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
+		if e.caps.Production {
+			return nil, false, fmt.Errorf("tenant_id is required for Airtel callbacks in production")
+		}
 		tenantID = "default"
 	}
 	eventKey := "airtel_callback::" + firstNonBlank(cb.TransactionID, cb.ReferenceID)
@@ -596,9 +627,16 @@ func (e *Engine) QueryAirtelTransaction(ctx context.Context, tenantID, msisdn, t
 	if err := e.requireProvider(e.caps.AirtelTx); err != nil {
 		return nil, err
 	}
-	if tenantID == "" {
-		return nil, fmt.Errorf("tenant_id is required")
+	tenantID = strings.TrimSpace(tenantID)
+	transactionID = strings.TrimSpace(transactionID)
+	if tenantID == "" || transactionID == "" {
+		return nil, fmt.Errorf("tenant_id and transaction_id are required")
 	}
+	normalized, err := money.NormalizeKenyanMSISDN(msisdn)
+	if err != nil {
+		return nil, err
+	}
+	msisdn = normalized
 	res, err := e.caps.AirtelTx.QueryTransaction(ctx, msisdn, transactionID)
 	if err != nil {
 		return nil, err
@@ -621,8 +659,13 @@ func (e *Engine) QueryAirtelBalance(ctx context.Context, tenantID, msisdn string
 	if err := e.requireProvider(e.caps.AirtelTx); err != nil {
 		return nil, err
 	}
+	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
 		return nil, fmt.Errorf("tenant_id is required")
+	}
+	msisdn, err := money.NormalizeKenyanMSISDN(msisdn)
+	if err != nil {
+		return nil, err
 	}
 	res, err := e.caps.AirtelTx.QueryBalance(ctx, msisdn)
 	if err != nil {
@@ -740,9 +783,25 @@ func validateReversalType(raw string) (string, error) {
 
 func firstNonBlank(values ...string) string {
 	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return v
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
 		}
 	}
 	return ""
+}
+
+// validateB2BCommandID canonicalizes Daraja B2B command IDs. Empty keeps
+// the gateway default (BusinessPayment); anything else unknown is rejected
+// before an operation is reserved, so a typo cannot strand a Created
+// provider operation.
+func validateB2BCommandID(raw string) (string, error) {
+	for _, cmd := range []string{"BusinessPayment", "BusinessPayBill", "BusinessBuyGoods", "DisburseFundsToBusiness"} {
+		if strings.EqualFold(strings.TrimSpace(raw), cmd) {
+			return cmd, nil
+		}
+	}
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	return "", fmt.Errorf("invalid B2B command_id %q (expected BusinessPayment, BusinessPayBill, BusinessBuyGoods, or DisburseFundsToBusiness)", raw)
 }

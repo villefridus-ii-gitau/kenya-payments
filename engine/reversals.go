@@ -135,7 +135,13 @@ func (e *Engine) HandleReversalResult(ctx context.Context, tenantID string, raw 
 	if err != nil {
 		return nil, false, err
 	}
-	tenantID = firstNonBlank(strings.TrimSpace(tenantID), "default")
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		if e.caps.Production {
+			return nil, false, fmt.Errorf("tenant_id is required for reversal results in production")
+		}
+		tenantID = "default"
+	}
 	return updateWebhook(e, ctx, func(ctx context.Context) (*store.PaymentIntent, bool, error) {
 		op, err := resolveProviderOperation(ctx, ops, tenantID, darajaReversal, result)
 		if err != nil {
