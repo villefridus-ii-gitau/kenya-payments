@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -43,17 +44,30 @@ func (l Level) String() string {
 	return "unknown"
 }
 
-// Satisfies reports whether l meets or exceeds required.
-func (l Level) Satisfies(required Level) bool { return l >= required && l != LevelNone }
+// Satisfies reports whether l meets or exceeds required. Unknown level
+// values (for example a garbage 99 from a provider payload) never satisfy
+// anything: treating them as "stronger than enhanced" would fail open.
+func (l Level) Satisfies(required Level) bool {
+	_, knownL := levelNames[l]
+	_, knownRequired := levelNames[required]
+	return knownL && knownRequired && l >= required && l != LevelNone
+}
 
-// ParseLevel accepts common spellings from provider payloads and config.
+// ParseLevel accepts common spellings from provider payloads and config,
+// ignoring case and "-", "_" and space separators ("Tier-1", "tier 1").
 func ParseLevel(raw string) (Level, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "basic", "tier1", "tier_1":
+	token := strings.NewReplacer("-", "", "_", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(raw)))
+	switch token {
+	case "none", "":
+		if token == "none" {
+			return LevelNone, nil
+		}
+		return LevelNone, fmt.Errorf("%w: %q", ErrInvalidLevel, raw)
+	case "basic", "tier1", "level1":
 		return LevelBasic, nil
-	case "standard", "tier2", "tier_2":
+	case "standard", "tier2", "level2":
 		return LevelStandard, nil
-	case "enhanced", "tier3", "tier_3":
+	case "enhanced", "tier3", "level3":
 		return LevelEnhanced, nil
 	default:
 		return LevelNone, fmt.Errorf("%w: %q", ErrInvalidLevel, raw)
@@ -120,26 +134,53 @@ type Registry struct {
 // NewRegistry creates an empty provider registry.
 func NewRegistry() *Registry { return &Registry{providers: make(map[string]Provider)} }
 
+// providerKey reduces a provider name for lookup: registration and lookup
+// both trim and lower-case, so "Acme-ID" and " acme-id " name one provider.
+func providerKey(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
+
+func isNilProvider(p Provider) bool {
+	if p == nil {
+		return true
+	}
+	rv := reflect.ValueOf(p)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // Register adds a provider. A duplicate name is rejected rather than silently
 // replacing an adapter that may be relied on by live payments.
 func (r *Registry) Register(provider Provider) error {
-	if provider == nil || provider.Name() == "" {
+	if r == nil {
+		return errors.New("KYC registry is not initialized")
+	}
+	if isNilProvider(provider) || providerKey(provider.Name()) == "" {
 		return errors.New("provider and name are required")
 	}
+	key := providerKey(provider.Name())
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.providers[provider.Name()]; exists {
+	if r.providers == nil { // zero-value Registry{} instead of NewRegistry()
+		r.providers = make(map[string]Provider)
+	}
+	if _, exists := r.providers[key]; exists {
 		return fmt.Errorf("KYC provider %q already registered", provider.Name())
 	}
-	r.providers[provider.Name()] = provider
+	r.providers[key] = provider
 	return nil
 }
 
 // Get returns a registered provider or ErrUnknownProvider.
 func (r *Registry) Get(name string) (Provider, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%w: registry is not initialized", ErrUnknownProvider)
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	provider, ok := r.providers[name]
+	provider, ok := r.providers[providerKey(name)]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownProvider, name)
 	}
@@ -149,7 +190,10 @@ func (r *Registry) Get(name string) (Provider, error) {
 // Verify chooses the strongest valid check for a subject. If no provider is
 // configured for a referenced check, verification fails closed.
 func (r *Registry) Verify(now time.Time, tenantID, subjectID string, required Level, checks []Check) (bool, string) {
-	if subjectID == "" || tenantID == "" || required == LevelNone {
+	if r == nil {
+		return false, "UNKNOWN_PROVIDER"
+	}
+	if strings.TrimSpace(subjectID) == "" || strings.TrimSpace(tenantID) == "" || required == LevelNone {
 		return false, "MISSING_IDENTITY"
 	}
 	best := LevelNone

@@ -6,8 +6,11 @@ package jurisdiction
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
+
+	"github.com/villefridus-ii-gitau/kenya-payments/normalize"
 )
 
 // Code is an ISO-3166 alpha-2 country code.
@@ -48,35 +51,99 @@ type adapter struct {
 	limits Limits
 }
 
-func (a adapter) Code() Code     { return a.code }
-func (a adapter) Limits() Limits { return a.limits }
+func (a adapter) Code() Code { return a.code }
+func (a adapter) Limits() Limits {
+	cp := a.limits
+	cp.AllowedRails = append([]string(nil), a.limits.AllowedRails...)
+	return cp
+}
+
+// canonicalRailToken reduces a rail label ("mpesa", "M-Pesa STK", "mpsea",
+// "airtel_money", ...) and an AllowedRails entry ("MPESA", "AIRTEL", ...)
+// to the same upper-case family token so spelling variants compare equal.
+func canonicalRailToken(rail string) string {
+	if f := normalize.ProviderFamily(rail); f != "" {
+		return strings.ToUpper(f)
+	}
+	switch normalize.CanonicalRail(rail) {
+	case "mpesa_stk", "mpesa_c2b":
+		return "MPESA"
+	case "airtel_money":
+		return "AIRTEL"
+	case "card":
+		return "CARD"
+	case "bank_pesalink":
+		return "BANK"
+	}
+	return strings.ToUpper(strings.TrimSpace(rail))
+}
+
 func (a adapter) Validate(amountMinor int64, rail string, dailyUsedMinor int64) error {
 	if amountMinor <= 0 {
 		return fmt.Errorf("%w: amount must be positive", ErrLimitExceeded)
 	}
-	if amountMinor > a.limits.MaxSingleMinor || dailyUsedMinor+amountMinor > a.limits.DailyMinor {
+	if dailyUsedMinor < 0 {
+		return fmt.Errorf("%w: daily used amount cannot be negative", ErrLimitExceeded)
+	}
+	// Compare against the remaining daily allowance instead of summing:
+	// dailyUsedMinor+amountMinor overflows int64 when dailyUsedMinor is
+	// near math.MaxInt64, wrapping negative and silently bypassing the
+	// daily limit.
+	remaining := a.limits.DailyMinor - dailyUsedMinor
+	if amountMinor > a.limits.MaxSingleMinor || remaining < 0 || amountMinor > remaining {
 		return fmt.Errorf("%w: country=%s amount=%d", ErrLimitExceeded, a.code, amountMinor)
 	}
 	if len(a.limits.AllowedRails) == 0 {
 		return nil
 	}
-	rail = strings.ToUpper(strings.TrimSpace(rail))
+	want := canonicalRailToken(rail)
 	for _, allowed := range a.limits.AllowedRails {
-		if strings.EqualFold(allowed, rail) {
+		if canonicalRailToken(allowed) == want {
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: country=%s rail=%s", ErrRailNotAllowed, a.code, rail)
 }
 
+// canonicalCode trims, upper-cases and folds common country spellings
+// (alpha-2, alpha-3 and full names for the served countries) to one code.
+func canonicalCode(code Code) Code {
+	c := strings.ToUpper(strings.TrimSpace(string(code)))
+	switch c {
+	case "KENYA", "KEN":
+		return KE
+	case "NIGERIA", "NGA":
+		return NG
+	case "GHANA", "GHA":
+		return GH
+	default:
+		return Code(c)
+	}
+}
+
+func isNilAdapter(a Adapter) bool {
+	if a == nil {
+		return true
+	}
+	rv := reflect.ValueOf(a)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // NewAdapter creates an adapter with explicit limits.
 func NewAdapter(code Code, limits Limits) (Adapter, error) {
+	code = canonicalCode(code)
 	if code == "" || limits.MaxSingleMinor <= 0 || limits.DailyMinor <= 0 {
 		return nil, errors.New("jurisdiction code and positive limits are required")
 	}
 	if limits.MaxSingleMinor > limits.DailyMinor {
 		return nil, errors.New("single-transfer limit cannot exceed daily limit")
 	}
+	limits.AllowedRails = append([]string(nil), limits.AllowedRails...)
 	return adapter{code: code, limits: limits}, nil
 }
 
@@ -89,22 +156,32 @@ type Registry struct {
 func NewRegistry() *Registry { return &Registry{adapters: make(map[Code]Adapter)} }
 
 func (r *Registry) Register(a Adapter) error {
-	if a == nil || a.Code() == "" {
+	if r == nil {
+		return errors.New("jurisdiction registry is not initialized")
+	}
+	if isNilAdapter(a) || canonicalCode(a.Code()) == "" {
 		return errors.New("adapter and code are required")
 	}
+	code := canonicalCode(a.Code())
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.adapters[a.Code()]; exists {
-		return fmt.Errorf("jurisdiction %s already registered", a.Code())
+	if r.adapters == nil { // zero-value Registry{} instead of NewRegistry()
+		r.adapters = make(map[Code]Adapter)
 	}
-	r.adapters[a.Code()] = a
+	if _, exists := r.adapters[code]; exists {
+		return fmt.Errorf("jurisdiction %s already registered", code)
+	}
+	r.adapters[code] = a
 	return nil
 }
 
 func (r *Registry) Get(code Code) (Adapter, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%w: registry is not initialized", ErrUnknownJurisdiction)
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	a, ok := r.adapters[Code(strings.ToUpper(string(code)))]
+	a, ok := r.adapters[canonicalCode(code)]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownJurisdiction, code)
 	}
