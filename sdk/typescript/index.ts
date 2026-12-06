@@ -50,21 +50,26 @@ const ROUTE_CATEGORIES = [
 ] as const;
 
 export function kesToCents(amountKes: number): number {
-  if (!Number.isFinite(amountKes)) throw new Error('amountKes must be finite');
+  if (typeof amountKes !== 'number' || !Number.isFinite(amountKes)) throw new Error('amountKes must be a finite number');
   // Match the Go SDK: half away from zero, never banker's rounding.
   const magnitude = Math.floor(Math.abs(amountKes) * 100 + 0.5);
+  if (!Number.isSafeInteger(magnitude)) throw new Error('amountKes is out of range');
   return amountKes < 0 ? -magnitude : magnitude;
 }
 
 export function centsToKes(cents: number): string {
+  if (typeof cents !== 'number' || !Number.isSafeInteger(cents)) throw new Error('cents must be a safe integer');
   const sign = cents < 0 ? '-' : '';
-  const magnitude = Math.abs(Math.trunc(cents));
+  const magnitude = Math.abs(cents);
   return `KES ${sign}${Math.trunc(magnitude / 100)}.${String(magnitude % 100).padStart(2, '0')}`;
 }
 
 export function calculateKenyaVat(subtotalCents: number, exempt = false): [number, number] {
+  if (typeof subtotalCents !== 'number' || !Number.isSafeInteger(subtotalCents)) throw new Error('subtotalCents must be a safe integer');
   if (exempt || subtotalCents <= 0) return [0, subtotalCents];
+  if (subtotalCents > Math.floor(Number.MAX_SAFE_INTEGER / 1600)) throw new Error('subtotalCents is out of range');
   const vat = Math.floor((subtotalCents * 1600 + 5000) / 10000);
+  if (!Number.isSafeInteger(vat)) throw new Error('subtotalCents is out of range');
   return [vat, subtotalCents + vat];
 }
 
@@ -101,6 +106,7 @@ function closest(token: string, candidates: readonly string[]): string {
 
 /** Map misspelled/alternate provider names to a canonical family. */
 export function normalizeProvider(provider: string): string {
+  if (typeof provider !== 'string') throw new Error('provider must be a string');
   const token = provider.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (!token) return '';
   if (PROVIDER_FAMILIES[token]) return PROVIDER_FAMILIES[token];
@@ -113,6 +119,7 @@ export function normalizeProvider(provider: string): string {
 
 /** Resolve a route category, tolerating case, separators and typos. */
 export function normalizeRouteCategory(category: string): string {
+  if (typeof category !== 'string') throw new Error('category must be a string');
   const token = category.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (!token || token === 'all') return 'all';
   const provider = normalizeProvider(token);
@@ -145,11 +152,24 @@ export class KenyaPaymentsClient {
   private readonly authToken: string;
 
   constructor(baseUrl: string = 'http://localhost:8093', timeoutMs = 15000, authToken = '') {
-    const trimmed = baseUrl.trim().replace(/\/+$/, '');
-    if (!trimmed) throw new Error('baseUrl is required');
-    this.baseUrl = trimmed;
+    if (typeof baseUrl !== 'string' || !baseUrl.trim()) throw new Error('baseUrl is required');
+    let parsed: URL;
+    try {
+      parsed = new URL(baseUrl.trim());
+    } catch {
+      throw new Error('baseUrl must be a valid http(s) URL');
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
+      throw new Error('baseUrl must be an http(s) URL with a host');
+    }
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new Error('timeoutMs must be a positive number');
+    }
+    if (typeof authToken !== 'string') throw new Error('authToken must be a string');
+    if (authToken !== '' && authToken.trim() === '') throw new Error('authToken must not be blank');
+    this.baseUrl = baseUrl.trim().replace(/\/+$/, '');
     this.timeoutMs = timeoutMs;
-    this.authToken = authToken;
+    this.authToken = authToken.trim();
   }
 
   private path(route: string, params?: Params): string {
@@ -222,8 +242,10 @@ export class KenyaPaymentsClient {
   }
 
   async reconcile(tenantId: string, provider: string, lines: Array<Record<string, unknown>>): Promise<Record<string, unknown>> {
+    const normalized = normalizeProvider(provider);
+    if (!normalized) throw new Error('provider is required');
     return this.request('POST', PREDEFINED_ROUTES['reconcile.run'], {
-      tenant_id: tenantId, provider: normalizeProvider(provider), lines,
+      tenant_id: tenantId, provider: normalized, lines,
     });
   }
 
@@ -347,6 +369,9 @@ export class KenyaPaymentsClient {
           parsed = JSON.parse(text);
         } catch {
           throw new Error(`HTTP ${res.status}: invalid JSON response`);
+        }
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error(`HTTP ${res.status}: expected a JSON object response`);
         }
       }
       if (!res.ok) {

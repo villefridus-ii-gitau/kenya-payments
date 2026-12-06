@@ -186,3 +186,22 @@ test('KenyaPaymentsClient interacts over HTTP', async () => {
     await new Promise<void>((r) => srv.close(() => r()));
   }
 });
+
+test('misuse guards', () => {
+  assert.throws(() => kesToCents(1e308));
+  assert.throws(() => kesToCents(Number.NaN));
+  assert.throws(() => centsToKes(Number.NaN));
+  assert.throws(() => centsToKes(1500.9));
+  assert.throws(() => centsToKes(Infinity));
+  assert.throws(() => calculateKenyaVat(100.5));
+  assert.throws(() => calculateKenyaVat(Number.MAX_SAFE_INTEGER - 1), /out of range/);
+  assert.throws(() => normalizeProvider(null as any), /must be a string/);
+  assert.throws(() => normalizeRouteCategory(undefined as any), /must be a string/);
+  assert.equal(normalizeRouteCategory(''), 'all');
+  assert.throws(() => new KenyaPaymentsClient(null as any));
+  assert.throws(() => new KenyaPaymentsClient('htp://localhost:8093'));
+  assert.throws(() => new KenyaPaymentsClient('http://localhost:8093', 0));
+  assert.throws(() => new KenyaPaymentsClient('http://localhost:8093', Number.NaN));
+  assert.throws(() => new KenyaPaymentsClient('http://localhost:8093', 15000, '   '));
+  assert.throws(() => new KenyaPaymentsClient('http://localhost:8093', 15000, null as any));
+});

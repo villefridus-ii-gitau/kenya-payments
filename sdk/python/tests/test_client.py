@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from kenya_payments import (
     PREDEFINED_ROUTES,
     KenyaPaymentsClient,
+    KenyaPaymentsError,
     calculate_kenya_vat,
     cents_to_kes,
     kes_to_cents,
@@ -91,12 +92,13 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
             c._request("GET", "/large")
         with self.assertRaises(json.JSONDecodeError):
             c._request("GET", "/html")
-        with self.assertRaises(urllib.error.HTTPError) as ctx:
+        with self.assertRaises(KenyaPaymentsError) as ctx:
             c._request("GET", "/boom")
-        self.assertEqual(ctx.exception.code, 500)
-        with self.assertRaises(urllib.error.HTTPError) as bad:
+        self.assertEqual(ctx.exception.status, 500)
+        self.assertEqual(ctx.exception.payload.get("error"), "boom")
+        with self.assertRaises(KenyaPaymentsError) as bad:
             c._request("GET", "/badrequest")
-        self.assertEqual(bad.exception.code, 400)
+        self.assertEqual(bad.exception.status, 400)
 
     def test_api_token_header(self):
         c = KenyaPaymentsClient(self.url, api_token="sdk-token")
@@ -160,7 +162,7 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
             for i in range(len(cases)):
                 try:
                     c._request("GET", f"/matrix/{i}")
-                except (urllib.error.HTTPError, ValueError, json.JSONDecodeError, OSError):
+                except (urllib.error.HTTPError, KenyaPaymentsError, ValueError, json.JSONDecodeError, OSError):
                     pass
         finally:
             srv.shutdown()
@@ -195,6 +197,38 @@ class TestKenyaPaymentsPythonSDK(unittest.TestCase):
         self.assertEqual(normalize_provider("M-Pesa"), "mpesa")
         self.assertEqual(normalize_provider("mpsea"), "mpesa")
         self.assertEqual(normalize_provider("Airtel Money"), "airtel")
+        with self.assertRaises(ValueError):
+            kes_to_cents(1e308)
+        with self.assertRaises(TypeError):
+            kes_to_cents(True)
+        with self.assertRaises(TypeError):
+            kes_to_cents("1500")
+        with self.assertRaises(TypeError):
+            cents_to_kes(1500.9)
+        with self.assertRaises(TypeError):
+            cents_to_kes(True)
+        with self.assertRaises(TypeError):
+            calculate_kenya_vat(100.5)
+        with self.assertRaises(TypeError):
+            normalize_provider(None)
+        self.assertEqual(normalize_provider("none"), "none")
+        from kenya_payments.client import normalize_route_category
+        self.assertEqual(normalize_route_category(""), "all")
+        with self.assertRaises(TypeError):
+            normalize_route_category(None)
+        with self.assertRaises(ValueError):
+            KenyaPaymentsClient(None)
+        with self.assertRaises(ValueError):
+            KenyaPaymentsClient("htp://localhost:8093")
+        with self.assertRaises(ValueError):
+            KenyaPaymentsClient("http://127.0.0.1:8093", timeout=0)
+        with self.assertRaises(ValueError):
+            KenyaPaymentsClient("http://127.0.0.1:8093", timeout=-1)
+        with self.assertRaises(ValueError):
+            KenyaPaymentsClient("http://127.0.0.1:8093", api_token="   ")
+        with self.assertRaises(ValueError):
+            c_reconcile = KenyaPaymentsClient(self.url)
+            c_reconcile.reconcile("gck", "", [])
 
     def test_http_client(self):
         c = KenyaPaymentsClient(self.url, api_token="operator")

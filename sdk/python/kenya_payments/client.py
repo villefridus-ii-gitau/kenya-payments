@@ -68,24 +68,43 @@ ROUTE_CATEGORIES = (
 
 
 def kes_to_cents(amount_kes: float) -> int:
+    if isinstance(amount_kes, bool) or not isinstance(amount_kes, (int, float)):
+        raise TypeError("amount_kes must be a number")
     if not math.isfinite(amount_kes):
         raise ValueError("amount_kes must be finite")
+    scaled = abs(amount_kes) * 100
+    if scaled > 9.223372036854776e18:
+        raise ValueError("amount_kes is out of range")
     # Match the Go SDK: half away from zero, never banker's rounding.
-    magnitude = int(math.floor(abs(amount_kes) * 100 + 0.5))
+    magnitude = int(math.floor(scaled + 0.5))
     return -magnitude if amount_kes < 0 else magnitude
 
 
 def cents_to_kes(cents: int) -> str:
+    if isinstance(cents, bool) or not isinstance(cents, int):
+        raise TypeError("cents must be an integer")
     sign = "-" if cents < 0 else ""
-    magnitude = abs(int(cents))
+    magnitude = abs(cents)
     return f"KES {sign}{magnitude // 100}.{magnitude % 100:02d}"
 
 
 def calculate_kenya_vat(subtotal_cents: int, exempt: bool = False) -> Tuple[int, int]:
+    if isinstance(subtotal_cents, bool) or not isinstance(subtotal_cents, int):
+        raise TypeError("subtotal_cents must be an integer")
     if exempt or subtotal_cents <= 0:
         return 0, subtotal_cents
     vat = (subtotal_cents * 1600 + 5000) // 10000
     return vat, subtotal_cents + vat
+
+
+class KenyaPaymentsError(Exception):
+    """Raised for non-2xx API responses, with the parsed payload attached."""
+
+    def __init__(self, status: int, payload: Dict[str, Any], message: str) -> None:
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+        self.payload = payload if isinstance(payload, dict) else {}
+        self.message = message
 
 
 def edit_distance(left: str, right: str) -> int:
@@ -126,7 +145,9 @@ def normalize_provider(provider: str) -> str:
     "M-Pesa", "mpesa_daraja", "mpsea" all become "mpesa". Unknown values are
     left trimmed and lower-cased rather than silently matching nothing.
     """
-    token = "".join(ch for ch in str(provider).lower() if ch.isalnum())
+    if not isinstance(provider, str):
+        raise TypeError("provider must be a string")
+    token = "".join(ch for ch in provider.lower() if ch.isalnum())
     if not token:
         return ""
     if token in _PROVIDER_FAMILIES:
@@ -140,6 +161,10 @@ def normalize_provider(provider: str) -> str:
 
 def normalize_route_category(category: str) -> str:
     """Resolve a route category, tolerating case, separators and typos."""
+    if not isinstance(category, str):
+        raise TypeError("category must be a string")
+    if not category.strip():
+        return "all"
     token = normalize_provider(category) if category.lower().startswith("m") else "".join(
         ch for ch in category.lower() if ch.isalnum()
     )
@@ -161,12 +186,22 @@ class KenyaPaymentsClient:
         timeout: int = 15,
         api_token: str = "",
     ) -> None:
-        base_url = base_url.strip().rstrip("/")
-        if not base_url:
+        if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("base_url is required")
-        self.base_url = base_url
+        parsed = urllib.parse.urlparse(base_url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("base_url must be an http(s) URL with a host")
+        self.base_url = base_url.strip().rstrip("/")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive number of seconds")
         self.timeout = timeout
-        self.api_token = api_token
+        if api_token is None:
+            api_token = ""
+        if not isinstance(api_token, str):
+            raise TypeError("api_token must be a string")
+        if api_token.strip() == "" and api_token != "":
+            raise ValueError("api_token must not be blank")
+        self.api_token = api_token.strip()
         self._opener = urllib.request.build_opener(_NoRedirect())
 
     # -- system -----------------------------------------------------------
@@ -227,8 +262,11 @@ class KenyaPaymentsClient:
         })
 
     def reconcile(self, tenant_id: str, provider: str, lines: List[Dict[str, Any]]) -> Dict[str, Any]:
+        normalized = normalize_provider(provider)
+        if not normalized:
+            raise ValueError("provider is required")
         return self._request("POST", PREDEFINED_ROUTES["reconcile.run"], {
-            "tenant_id": tenant_id, "provider": normalize_provider(provider), "lines": lines,
+            "tenant_id": tenant_id, "provider": normalized, "lines": lines,
         })
 
     def list_audit(self, tenant_id: str) -> Dict[str, Any]:
@@ -312,10 +350,32 @@ class KenyaPaymentsClient:
         req = urllib.request.Request(
             f"{self.base_url}{path}", data=data, headers=headers, method=method,
         )
-        with self._opener.open(req, timeout=self.timeout) as resp:
-            raw = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise ValueError(f"response exceeds {MAX_RESPONSE_BYTES} bytes")
-            if not raw:
-                return {}
-            return json.loads(raw.decode("utf-8"))
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            payload: Dict[str, Any] = {}
+            message = f"HTTP {exc.code}"
+            try:
+                body = exc.read(MAX_RESPONSE_BYTES + 1)
+            except Exception:
+                body = b""
+            if body:
+                try:
+                    parsed = json.loads(body.decode("utf-8", errors="replace"))
+                except (ValueError, UnicodeDecodeError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    detail = parsed.get("error")
+                    if isinstance(detail, str) and detail:
+                        message = detail
+            raise KenyaPaymentsError(exc.code, payload, message) from None
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError(f"response exceeds {MAX_RESPONSE_BYTES} bytes")
+        if not raw:
+            return {}
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("expected a JSON object response")
+        return parsed
