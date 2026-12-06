@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 )
 
 var (
@@ -38,21 +39,41 @@ type JournalReferenceReader interface {
 	GetJournalByReference(ctx context.Context, tenantID, referenceType, referenceID string) (*JournalEntry, error)
 }
 
-// ensurePrimary rejects a SplitStore with no usable backing store, so a
-// misconfiguration yields an error instead of a nil-pointer panic.
-func (s *SplitStore) ensurePrimary() error {
+// isNilStore reports whether a Store interface value is nil or a typed nil.
+func isNilStore(st Store) bool {
+	if st == nil {
+		return true
+	}
+	rv := reflect.ValueOf(st)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// primary resolves the effective primary store without mutating the
+// receiver: a caller that configured only the audit store still deserves a
+// working primary (delegating to the audit store), and concurrent readers
+// must never race a lazy write-back of that fallback.
+func (s *SplitStore) primary() (Store, error) {
 	if s == nil {
-		return fmt.Errorf("split store is nil")
+		return nil, fmt.Errorf("split store is nil")
 	}
-	if s.Primary != nil {
-		return nil
+	if !isNilStore(s.Primary) {
+		return s.Primary, nil
 	}
-	if s.Audit == nil {
-		return fmt.Errorf("split store has no primary or audit store configured")
+	if !isNilStore(s.Audit) {
+		return s.Audit, nil
 	}
-	// A caller that configured only the audit store still deserves a working
-	// primary; delegating to it is better than panicking on every call.
-	s.Primary = s.Audit
+	return nil, fmt.Errorf("split store has no primary or audit store configured")
+}
+
+func (s *SplitStore) auditStore() Store {
+	if s != nil && !isNilStore(s.Audit) {
+		return s.Audit
+	}
 	return nil
 }
 
@@ -97,26 +118,38 @@ type SplitStore struct {
 	Audit   Store
 }
 
+// Compile-time capability assertions: a SplitStore over a SQL primary must
+// expose the same optional capabilities as the primary itself.
+var (
+	_ OperationReserver      = (*SplitStore)(nil)
+	_ AtomicTransactor       = (*SplitStore)(nil)
+	_ JournalReferenceReader = (*SplitStore)(nil)
+	_ ProviderOperationStore = (*SplitStore)(nil)
+	_ AtomicAuditAppender    = (*SplitStore)(nil)
+)
+
 func (s *SplitStore) Migrate(ctx context.Context) error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	if err := s.Primary.Migrate(ctx); err != nil {
+	if err := primary.Migrate(ctx); err != nil {
 		return err
 	}
-	if s.Audit != nil && s.Audit != s.Primary {
-		return s.Audit.Migrate(ctx)
+	if audit := s.auditStore(); audit != nil && audit != primary {
+		return audit.Migrate(ctx)
 	}
 	return nil
 }
 
 func (s *SplitStore) Close() error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	err := s.Primary.Close()
-	if s.Audit != nil && s.Audit != s.Primary {
-		if e2 := s.Audit.Close(); e2 != nil && err == nil {
+	err = primary.Close()
+	if audit := s.auditStore(); audit != nil && audit != primary {
+		if e2 := audit.Close(); e2 != nil && err == nil {
 			err = e2
 		}
 	}
@@ -124,168 +157,291 @@ func (s *SplitStore) Close() error {
 }
 
 func (s *SplitStore) DriverInfo() string {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return "split(unconfigured)"
 	}
-	if s.Audit == nil || s.Audit == s.Primary {
-		return s.Primary.DriverInfo()
+	if audit := s.auditStore(); audit == nil || audit == primary {
+		return primary.DriverInfo()
+	} else {
+		return "split(" + primary.DriverInfo() + "+audit:" + audit.DriverInfo() + ")"
 	}
-	return "split(" + s.Primary.DriverInfo() + "+audit:" + s.Audit.DriverInfo() + ")"
 }
 
 func (s *SplitStore) SavePayment(ctx context.Context, p *PaymentIntent) error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	return s.Primary.SavePayment(ctx, p)
+	return primary.SavePayment(ctx, p)
 }
 func (s *SplitStore) GetPayment(ctx context.Context, tenantID, id string) (*PaymentIntent, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.GetPayment(ctx, tenantID, id)
+	return primary.GetPayment(ctx, tenantID, id)
 }
 func (s *SplitStore) GetPaymentByIdempotencyKey(ctx context.Context, tenantID, key string) (*PaymentIntent, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.GetPaymentByIdempotencyKey(ctx, tenantID, key)
+	return primary.GetPaymentByIdempotencyKey(ctx, tenantID, key)
 }
 func (s *SplitStore) GetPaymentByCheckoutRequestID(ctx context.Context, cid string) (*PaymentIntent, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.GetPaymentByCheckoutRequestID(ctx, cid)
+	return primary.GetPaymentByCheckoutRequestID(ctx, cid)
 }
 func (s *SplitStore) GetPaymentByOrderRef(ctx context.Context, tenantID, orderRef string) (*PaymentIntent, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.GetPaymentByOrderRef(ctx, tenantID, orderRef)
+	return primary.GetPaymentByOrderRef(ctx, tenantID, orderRef)
 }
 func (s *SplitStore) ListPayments(ctx context.Context, f Filter) ([]*PaymentIntent, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.ListPayments(ctx, f)
+	return primary.ListPayments(ctx, f)
 }
 func (s *SplitStore) SaveInvoice(ctx context.Context, inv *Invoice) error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	return s.Primary.SaveInvoice(ctx, inv)
+	return primary.SaveInvoice(ctx, inv)
 }
 func (s *SplitStore) GetInvoice(ctx context.Context, tenantID, id string) (*Invoice, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.GetInvoice(ctx, tenantID, id)
+	return primary.GetInvoice(ctx, tenantID, id)
 }
 func (s *SplitStore) ListInvoices(ctx context.Context, f Filter) ([]*Invoice, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.ListInvoices(ctx, f)
+	return primary.ListInvoices(ctx, f)
 }
 func (s *SplitStore) SavePayout(ctx context.Context, p *Payout) error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	return s.Primary.SavePayout(ctx, p)
+	return primary.SavePayout(ctx, p)
 }
 func (s *SplitStore) GetPayout(ctx context.Context, tenantID, id string) (*Payout, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.GetPayout(ctx, tenantID, id)
+	return primary.GetPayout(ctx, tenantID, id)
 }
 func (s *SplitStore) GetPayoutByIdempotencyKey(ctx context.Context, tenantID, key string) (*Payout, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.GetPayoutByIdempotencyKey(ctx, tenantID, key)
+	return primary.GetPayoutByIdempotencyKey(ctx, tenantID, key)
 }
 func (s *SplitStore) ListPayouts(ctx context.Context, f Filter) ([]*Payout, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.ListPayouts(ctx, f)
+	return primary.ListPayouts(ctx, f)
 }
 func (s *SplitStore) SaveJournal(ctx context.Context, j *JournalEntry) error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	return s.Primary.SaveJournal(ctx, j)
+	return primary.SaveJournal(ctx, j)
 }
 func (s *SplitStore) ListJournals(ctx context.Context, f Filter) ([]*JournalEntry, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.ListJournals(ctx, f)
+	return primary.ListJournals(ctx, f)
+}
+func (s *SplitStore) GetJournalByReference(ctx context.Context, tenantID, referenceType, referenceID string) (*JournalEntry, error) {
+	primary, err := s.primary()
+	if err != nil {
+		return nil, err
+	}
+	reader, ok := primary.(JournalReferenceReader)
+	if !ok {
+		return nil, fmt.Errorf("primary store does not support journal reference lookups")
+	}
+	return reader.GetJournalByReference(ctx, tenantID, referenceType, referenceID)
 }
 func (s *SplitStore) HasWebhookEvent(ctx context.Context, provider, eventKey string) (bool, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return false, err
 	}
-	return s.Primary.HasWebhookEvent(ctx, provider, eventKey)
+	return primary.HasWebhookEvent(ctx, provider, eventKey)
 }
 func (s *SplitStore) SaveWebhookEvent(ctx context.Context, w *WebhookRecord) error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	return s.Primary.SaveWebhookEvent(ctx, w)
+	return primary.SaveWebhookEvent(ctx, w)
 }
 func (s *SplitStore) SaveReconciliation(ctx context.Context, r *ReconciliationReport) error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	return s.Primary.SaveReconciliation(ctx, r)
+	return primary.SaveReconciliation(ctx, r)
 }
 func (s *SplitStore) ListReconciliations(ctx context.Context, f Filter) ([]*ReconciliationReport, error) {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	return s.Primary.ListReconciliations(ctx, f)
+	return primary.ListReconciliations(ctx, f)
 }
 func (s *SplitStore) AppendAudit(ctx context.Context, entry *AuditEntry) error {
-	if err := s.ensurePrimary(); err != nil {
+	if audit := s.auditStore(); audit != nil {
+		return audit.AppendAudit(ctx, entry)
+	}
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	if s.Audit != nil {
-		return s.Audit.AppendAudit(ctx, entry)
-	}
-	return s.Primary.AppendAudit(ctx, entry)
+	return primary.AppendAudit(ctx, entry)
 }
 func (s *SplitStore) AppendAuditAtomic(ctx context.Context, entry *AuditEntry, assign func(*AuditEntry) error) error {
-	if err := s.ensurePrimary(); err != nil {
+	primary, err := s.primary()
+	if err != nil {
 		return err
 	}
-	if s.Audit != nil {
-		if atomic, ok := s.Audit.(AtomicAuditAppender); ok {
+	if audit := s.auditStore(); audit != nil && audit != primary {
+		if atomic, ok := audit.(AtomicAuditAppender); ok {
 			return atomic.AppendAuditAtomic(ctx, entry, assign)
 		}
 	}
-	if atomic, ok := s.Primary.(AtomicAuditAppender); ok {
+	if atomic, ok := primary.(AtomicAuditAppender); ok {
 		return atomic.AppendAuditAtomic(ctx, entry, assign)
 	}
 	return fmt.Errorf("underlying store does not support atomic audit appends")
 }
 
 func (s *SplitStore) ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error) {
-	if err := s.ensurePrimary(); err != nil {
+	if audit := s.auditStore(); audit != nil {
+		return audit.ListAudit(ctx, f)
+	}
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	if s.Audit != nil {
-		return s.Audit.ListAudit(ctx, f)
-	}
-	return s.Primary.ListAudit(ctx, f)
+	return primary.ListAudit(ctx, f)
 }
 func (s *SplitStore) LastAudit(ctx context.Context, tenantID string) (*AuditEntry, error) {
-	if err := s.ensurePrimary(); err != nil {
+	if audit := s.auditStore(); audit != nil {
+		return audit.LastAudit(ctx, tenantID)
+	}
+	primary, err := s.primary()
+	if err != nil {
 		return nil, err
 	}
-	if s.Audit != nil {
-		return s.Audit.LastAudit(ctx, tenantID)
+	return primary.LastAudit(ctx, tenantID)
+}
+
+// ReservePayment delegates to the primary's OperationReserver capability.
+func (s *SplitStore) ReservePayment(ctx context.Context, p *PaymentIntent) error {
+	primary, err := s.primary()
+	if err != nil {
+		return err
 	}
-	return s.Primary.LastAudit(ctx, tenantID)
+	reserver, ok := primary.(OperationReserver)
+	if !ok {
+		return fmt.Errorf("primary store does not support payment reservations")
+	}
+	return reserver.ReservePayment(ctx, p)
+}
+
+// ReservePayout delegates to the primary's OperationReserver capability.
+func (s *SplitStore) ReservePayout(ctx context.Context, p *Payout) error {
+	primary, err := s.primary()
+	if err != nil {
+		return err
+	}
+	reserver, ok := primary.(OperationReserver)
+	if !ok {
+		return fmt.Errorf("primary store does not support payout reservations")
+	}
+	return reserver.ReservePayout(ctx, p)
+}
+
+// Transact delegates to the primary's AtomicTransactor capability.
+func (s *SplitStore) Transact(ctx context.Context, run func(context.Context) error) error {
+	primary, err := s.primary()
+	if err != nil {
+		return err
+	}
+	transactor, ok := primary.(AtomicTransactor)
+	if !ok {
+		return fmt.Errorf("primary store does not support transactions")
+	}
+	return transactor.Transact(ctx, run)
+}
+
+func (s *SplitStore) providerOperations() (ProviderOperationStore, error) {
+	primary, err := s.primary()
+	if err != nil {
+		return nil, err
+	}
+	ops, ok := primary.(ProviderOperationStore)
+	if !ok {
+		return nil, fmt.Errorf("primary store does not support provider operations")
+	}
+	return ops, nil
+}
+
+// ReserveProviderOperation delegates to the primary's ProviderOperationStore.
+func (s *SplitStore) ReserveProviderOperation(ctx context.Context, op *ProviderOperation) error {
+	ops, err := s.providerOperations()
+	if err != nil {
+		return err
+	}
+	return ops.ReserveProviderOperation(ctx, op)
+}
+
+// SaveProviderOperation delegates to the primary's ProviderOperationStore.
+func (s *SplitStore) SaveProviderOperation(ctx context.Context, op *ProviderOperation) error {
+	ops, err := s.providerOperations()
+	if err != nil {
+		return err
+	}
+	return ops.SaveProviderOperation(ctx, op)
+}
+
+// GetProviderOperation delegates to the primary's ProviderOperationStore.
+func (s *SplitStore) GetProviderOperation(ctx context.Context, tenantID, id string) (*ProviderOperation, error) {
+	ops, err := s.providerOperations()
+	if err != nil {
+		return nil, err
+	}
+	return ops.GetProviderOperation(ctx, tenantID, id)
+}
+
+// GetProviderOperationByReference delegates to the primary's ProviderOperationStore.
+func (s *SplitStore) GetProviderOperationByReference(ctx context.Context, tenantID, kind, reference string) (*ProviderOperation, error) {
+	ops, err := s.providerOperations()
+	if err != nil {
+		return nil, err
+	}
+	return ops.GetProviderOperationByReference(ctx, tenantID, kind, reference)
 }

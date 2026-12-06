@@ -55,6 +55,25 @@ func (t providerTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return t.Transport.RoundTrip(req)
 }
 
+// closeIdleConnections releases idle keep-alive connections held by a
+// provider client so repeated hub create/close cycles do not leak sockets
+// until the idle timeout. Nil and foreign transports are left alone.
+func closeIdleConnections(client *http.Client) {
+	if client == nil {
+		return
+	}
+	switch tr := client.Transport.(type) {
+	case providerTransport:
+		if tr.Transport != nil {
+			tr.Transport.CloseIdleConnections()
+		}
+	case *http.Transport:
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
 // closeBody closes a provider response body that may be nil when a custom
 // transport misbehaves; a nil Body must not panic a payment path.
 func closeBody(body io.ReadCloser) {

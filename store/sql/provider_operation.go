@@ -11,15 +11,23 @@ import (
 )
 
 func (s *Store) ReserveProviderOperation(ctx context.Context, op *store.ProviderOperation) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	return s.writeProviderOperation(ctx, op, true)
 }
 
 func (s *Store) SaveProviderOperation(ctx context.Context, op *store.ProviderOperation) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	return s.writeProviderOperation(ctx, op, false)
 }
 
 func (s *Store) writeProviderOperation(ctx context.Context, op *store.ProviderOperation, reserve bool) error {
-	if op == nil || op.TenantID == "" || op.ID == "" || op.Kind == "" || op.OriginatorConversationID == "" {
+	if op == nil || !validRecordIDs(op.TenantID, op.ID) || !validIDPart(op.Kind) || !validIDPart(op.OriginatorConversationID) {
 		return fmt.Errorf("provider operation requires an ID, tenant, kind, and originator reference")
 	}
 	return s.Transact(ctx, func(ctx context.Context) error {
@@ -73,6 +81,10 @@ func (s *Store) providerOperationReference(ctx context.Context, key string) (str
 }
 
 func (s *Store) GetProviderOperation(ctx context.Context, tenantID, id string) (*store.ProviderOperation, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	var raw string
 	query := fmt.Sprintf("SELECT payload FROM %s WHERE id=%s AND tenant_id=%s", s.table("provider_operations"), s.ph(1), s.ph(2))
 	if err := s.scanRowRetryBusy(ctx, &raw, query, id, tenantID); err != nil {
@@ -92,6 +104,10 @@ func (s *Store) GetProviderOperation(ctx context.Context, tenantID, id string) (
 }
 
 func (s *Store) GetProviderOperationByReference(ctx context.Context, tenantID, kind, reference string) (*store.ProviderOperation, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	id, err := s.providerOperationReference(ctx, store.ProviderOperationKey(tenantID, kind, reference))
 	if err != nil {
 		return nil, err

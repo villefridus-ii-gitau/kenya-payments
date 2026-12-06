@@ -4,6 +4,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"errors"
+	"fmt"
 )
 
 type transactionKey struct{ store *Store }
@@ -11,12 +12,22 @@ type transactionKey struct{ store *Store }
 var errAuditSequenceConflict = errors.New("concurrent audit append")
 
 func (s *Store) transaction(ctx context.Context) *stdsql.Tx {
+	if ctx == nil {
+		return nil
+	}
 	tx, _ := ctx.Value(transactionKey{s}).(*stdsql.Tx)
 	return tx
 }
 
 // Transact retries short, storage-only serializable transactions on contention.
 func (s *Store) Transact(ctx context.Context, run func(context.Context) error) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
+	if run == nil {
+		return fmt.Errorf("transact callback is nil")
+	}
 	if s.transaction(ctx) != nil {
 		return run(ctx)
 	}

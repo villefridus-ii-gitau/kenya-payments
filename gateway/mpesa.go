@@ -66,6 +66,15 @@ func NewMpesaDaraja(cfg MpesaConfig) *MpesaDaraja {
 
 func (m *MpesaDaraja) Name() string { return "mpesa_daraja" }
 
+// Close releases idle HTTP connections. Safe on a nil receiver.
+func (m *MpesaDaraja) Close() error {
+	if m == nil {
+		return nil
+	}
+	closeIdleConnections(m.client)
+	return nil
+}
+
 // httpClient returns the configured client, or a default provider client
 // for zero-value adapters. A nil *http.Client used to panic inside the
 // token-refresh goroutine, which no caller recover() can catch.

@@ -40,6 +40,15 @@ func NewAirtelMoney(cfg AirtelConfig) *AirtelMoney {
 
 func (a *AirtelMoney) Name() string { return "airtel_money_ke" }
 
+// Close releases idle HTTP connections. Safe on a nil receiver.
+func (a *AirtelMoney) Close() error {
+	if a == nil {
+		return nil
+	}
+	closeIdleConnections(a.client)
+	return nil
+}
+
 func (a *AirtelMoney) ready() error {
 	if a == nil {
 		return ErrGatewayNotConfigured

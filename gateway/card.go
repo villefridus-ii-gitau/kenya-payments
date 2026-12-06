@@ -46,6 +46,15 @@ func NewCardGateway(cfg CardConfig) *CardGateway {
 	return &CardGateway{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
 }
 
+// Close releases idle HTTP connections. Safe on a nil receiver.
+func (c *CardGateway) Close() error {
+	if c == nil {
+		return nil
+	}
+	closeIdleConnections(c.client)
+	return nil
+}
+
 func (c *CardGateway) Name() string {
 	if c != nil && c.cfg.Paystack {
 		return "paystack"

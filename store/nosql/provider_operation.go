@@ -13,15 +13,23 @@ import (
 const providerOperations = "provider_operations"
 
 func (s *Store) ReserveProviderOperation(ctx context.Context, op *store.ProviderOperation) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	return s.writeProviderOperation(ctx, op, true)
 }
 
 func (s *Store) SaveProviderOperation(ctx context.Context, op *store.ProviderOperation) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	return s.writeProviderOperation(ctx, op, false)
 }
 
 func (s *Store) writeProviderOperation(ctx context.Context, op *store.ProviderOperation, reserve bool) error {
-	if op == nil || op.ID == "" || op.TenantID == "" || op.Kind == "" || op.OriginatorConversationID == "" {
+	if op == nil || !validRecordIDs(op.TenantID, op.ID) || !validIDPart(op.Kind) || !validIDPart(op.OriginatorConversationID) {
 		return fmt.Errorf("provider operation requires an ID, tenant, kind, and originator reference")
 	}
 	s.mu.Lock()
@@ -55,6 +63,10 @@ func (s *Store) writeProviderOperation(ctx context.Context, op *store.ProviderOp
 }
 
 func (s *Store) GetProviderOperation(ctx context.Context, tenantID, id string) (*store.ProviderOperation, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	raw, err := s.col.Get(ctx, providerOperations, tenantID+"::"+id)
@@ -75,6 +87,10 @@ func (s *Store) GetProviderOperation(ctx context.Context, tenantID, id string) (
 }
 
 func (s *Store) GetProviderOperationByReference(ctx context.Context, tenantID, kind, reference string) (*store.ProviderOperation, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	records, err := s.col.List(ctx, providerOperations)

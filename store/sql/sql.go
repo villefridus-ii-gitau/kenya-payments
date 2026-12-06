@@ -40,11 +40,50 @@ type Store struct {
 	opts   Options
 	ownsDB bool
 
+	closeOnce sync.Once
+	closeErr  error
+
 	// Process-local secondary indexes. They avoid loading and unmarshalling
 	// every payment for point lookups; a scan fallback keeps them correct when
 	// rows were written by another process or by an older version.
 	checkoutIndex sync.Map // checkoutRequestID -> "tenant::id"
 	orderIndex    sync.Map // tenant+"\x00"+orderRef -> "tenant::id"
+}
+
+var errStoreNotConfigured = errors.New("sql store is not configured")
+
+// ready guards every exported method against nil/zero receivers and
+// typed-nil *sql.DB handles, which otherwise panic on first use.
+func (s *Store) ready() error {
+	if s == nil || s.db == nil {
+		return errStoreNotConfigured
+	}
+	return nil
+}
+
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// validIDPart rejects empty, whitespace-padded, overlong, non-UTF-8 and
+// control-character identifiers (see the nosql store for rationale).
+func validIDPart(s string) bool {
+	if s == "" || len(s) > 128 || strings.TrimSpace(s) != s || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validRecordIDs(tenantID, id string) bool {
+	return validIDPart(tenantID) && validIDPart(id)
 }
 
 // indexKey builds a collision-free composite key for the secondary indexes.
@@ -55,12 +94,13 @@ func indexKey(parts ...string) string {
 var safeIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func normalizeOptions(opts Options) (Options, error) {
+	opts.Dialect = Dialect(strings.ToLower(strings.TrimSpace(string(opts.Dialect))))
 	if opts.Dialect == "" {
-		opts.Dialect = DialectPostgres
+		return opts, fmt.Errorf("dialect is required (postgres, mysql, sqlite, sqlserver, or oracle)")
 	}
 	// Validate even in shared-DB mode: an unrecognized dialect would otherwise
 	// silently generate wrong placeholders and non-atomic upserts.
-	switch strings.ToLower(string(opts.Dialect)) {
+	switch opts.Dialect {
 	case "postgres", "postgresql":
 		opts.Dialect = DialectPostgres
 	case "mysql":
@@ -77,11 +117,16 @@ func normalizeOptions(opts Options) (Options, error) {
 	if opts.TablePrefix == "" {
 		opts.TablePrefix = "kp_"
 	}
-	if !safeIdent.MatchString(opts.TablePrefix) {
+	if len(opts.TablePrefix) > 32 || !safeIdent.MatchString(opts.TablePrefix) {
 		return opts, fmt.Errorf("invalid table prefix %q", opts.TablePrefix)
 	}
-	if opts.SchemaName != "" && !safeIdent.MatchString(opts.SchemaName) {
-		return opts, fmt.Errorf("invalid schema name %q", opts.SchemaName)
+	if opts.SchemaName != "" {
+		if opts.Dialect != DialectPostgres {
+			return opts, fmt.Errorf("schema name is only supported for Postgres (dialect %q)", opts.Dialect)
+		}
+		if len(opts.SchemaName) > 63 || !safeIdent.MatchString(opts.SchemaName) {
+			return opts, fmt.Errorf("invalid schema name %q", opts.SchemaName)
+		}
 	}
 	return opts, nil
 }
@@ -183,13 +228,21 @@ func driverRegistered(name string) bool {
 }
 
 func (s *Store) Close() error {
-	if s.ownsDB && s.db != nil {
-		return s.db.Close()
+	if s == nil {
+		return errStoreNotConfigured
 	}
-	return nil
+	s.closeOnce.Do(func() {
+		if s.ownsDB && s.db != nil {
+			s.closeErr = s.db.Close()
+		}
+	})
+	return s.closeErr
 }
 
 func (s *Store) DriverInfo() string {
+	if s == nil || s.db == nil {
+		return "sql:nil"
+	}
 	info := fmt.Sprintf("sql:%s(prefix=%s,shared=%v)", s.opts.Dialect, s.opts.TablePrefix, !s.ownsDB)
 	if s.opts.SchemaName != "" {
 		info += "(schema=" + s.opts.SchemaName + ")"
@@ -219,6 +272,10 @@ func (s *Store) ph(i int) string {
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if s.opts.SchemaName != "" && s.opts.Dialect == DialectPostgres {
 		if _, err := s.db.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+s.opts.SchemaName); err != nil {
 			return err
@@ -305,6 +362,10 @@ func (s *Store) createUniqueIndex(ctx context.Context, base, suffix, columns str
 }
 
 func (s *Store) DiscoverTables(ctx context.Context) ([]string, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	var q string
 	var args []any
 	switch s.opts.Dialect {
@@ -421,7 +482,7 @@ func listRecords[T any](ctx context.Context, s *Store, base, tenantID string, in
 	}
 	defer rows.Close()
 
-	var records []*T
+	records := make([]*T, 0)
 	for rows.Next() {
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
@@ -439,11 +500,14 @@ func listRecords[T any](ctx context.Context, s *Store, base, tenantID string, in
 }
 
 func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if p == nil {
 		return fmt.Errorf("payment is nil")
 	}
-	if strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.ID) == "" ||
-		!utf8.ValidString(p.TenantID) || !utf8.ValidString(p.ID) {
+	if !validRecordIDs(p.TenantID, p.ID) {
 		return fmt.Errorf("payment requires a valid non-empty id and tenant_id")
 	}
 	key := p.TenantID + "::" + p.ID
@@ -460,8 +524,11 @@ func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
 }
 
 func (s *Store) ReservePayment(ctx context.Context, p *store.PaymentIntent) error {
-	if p == nil || strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.ID) == "" ||
-		!utf8.ValidString(p.TenantID) || !utf8.ValidString(p.ID) {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
+	if p == nil || !validRecordIDs(p.TenantID, p.ID) {
 		return fmt.Errorf("payment requires a valid non-empty id and tenant_id")
 	}
 	raw, err := json.Marshal(p)
@@ -488,6 +555,10 @@ func (s *Store) getPaymentByRowKey(ctx context.Context, key string) (*store.Paym
 }
 
 func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	var raw string
 	if err := s.scanRowRetryBusy(ctx, &raw, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payments"), s.ph(1)), tenantID+"::"+id); err != nil {
 		if err == stdsql.ErrNoRows {
@@ -506,6 +577,10 @@ func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.Pay
 }
 
 func (s *Store) GetPaymentByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if key == "" {
 		return nil, store.ErrNotFound
 	}
@@ -528,6 +603,10 @@ func (s *Store) GetPaymentByIdempotencyKey(ctx context.Context, tenantID, key st
 }
 
 func (s *Store) GetPaymentByCheckoutRequestID(ctx context.Context, cid string) (*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if cid == "" {
 		return nil, store.ErrNotFound
 	}
@@ -551,6 +630,10 @@ func (s *Store) GetPaymentByCheckoutRequestID(ctx context.Context, cid string) (
 }
 
 func (s *Store) GetPaymentByOrderRef(ctx context.Context, tenantID, orderRef string) (*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if orderRef == "" {
 		return nil, store.ErrNotFound
 	}
@@ -574,6 +657,10 @@ func (s *Store) GetPaymentByOrderRef(ctx context.Context, tenantID, orderRef str
 }
 
 func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	records, err := listRecords(ctx, s, "payments", f.TenantID, func(record *store.PaymentIntent) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID) && (f.Status == "" || record.Status == f.Status) && (f.Rail == "" || record.Rail == f.Rail)
 	})
@@ -585,17 +672,24 @@ func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.Paym
 }
 
 func (s *Store) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if inv == nil {
 		return fmt.Errorf("invoice is nil")
 	}
-	if strings.TrimSpace(inv.TenantID) == "" || strings.TrimSpace(inv.ID) == "" ||
-		!utf8.ValidString(inv.TenantID) || !utf8.ValidString(inv.ID) {
+	if !validRecordIDs(inv.TenantID, inv.ID) {
 		return fmt.Errorf("invoice requires a valid non-empty id and tenant_id")
 	}
 	return s.upsert(ctx, "invoices", inv.TenantID+"::"+inv.ID, inv.TenantID, inv.InvoiceNumber, inv)
 }
 
 func (s *Store) GetInvoice(ctx context.Context, tenantID, id string) (*store.Invoice, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	var raw string
 	if err := s.scanRowRetryBusy(ctx, &raw, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("invoices"), s.ph(1)), tenantID+"::"+id); err != nil {
 		if err == stdsql.ErrNoRows {
@@ -614,25 +708,35 @@ func (s *Store) GetInvoice(ctx context.Context, tenantID, id string) (*store.Inv
 }
 
 func (s *Store) ListInvoices(ctx context.Context, f store.Filter) ([]*store.Invoice, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	return listRecords(ctx, s, "invoices", f.TenantID, func(record *store.Invoice) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID)
 	})
 }
 
 func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if p == nil {
 		return fmt.Errorf("payout is nil")
 	}
-	if strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.ID) == "" ||
-		!utf8.ValidString(p.TenantID) || !utf8.ValidString(p.ID) {
+	if !validRecordIDs(p.TenantID, p.ID) {
 		return fmt.Errorf("payout requires a valid non-empty id and tenant_id")
 	}
 	return s.upsert(ctx, "payouts", p.TenantID+"::"+p.ID, p.TenantID, p.IdempotencyKey, p)
 }
 
 func (s *Store) ReservePayout(ctx context.Context, p *store.Payout) error {
-	if p == nil || strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.ID) == "" ||
-		!utf8.ValidString(p.TenantID) || !utf8.ValidString(p.ID) {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
+	if p == nil || !validRecordIDs(p.TenantID, p.ID) {
 		return fmt.Errorf("payout requires a valid non-empty id and tenant_id")
 	}
 	raw, err := json.Marshal(p)
@@ -643,6 +747,10 @@ func (s *Store) ReservePayout(ctx context.Context, p *store.Payout) error {
 }
 
 func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payout, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	var raw string
 	if err := s.scanRowRetryBusy(ctx, &raw, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("payouts"), s.ph(1)), tenantID+"::"+id); err != nil {
 		if err == stdsql.ErrNoRows {
@@ -661,6 +769,10 @@ func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payo
 }
 
 func (s *Store) GetPayoutByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.Payout, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if key == "" {
 		return nil, store.ErrNotFound
 	}
@@ -683,17 +795,24 @@ func (s *Store) GetPayoutByIdempotencyKey(ctx context.Context, tenantID, key str
 }
 
 func (s *Store) ListPayouts(ctx context.Context, f store.Filter) ([]*store.Payout, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	return listRecords(ctx, s, "payouts", f.TenantID, func(record *store.Payout) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID)
 	})
 }
 
 func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if j == nil {
 		return fmt.Errorf("journal is nil")
 	}
-	if strings.TrimSpace(j.TenantID) == "" || strings.TrimSpace(j.ID) == "" ||
-		!utf8.ValidString(j.TenantID) || !utf8.ValidString(j.ID) {
+	if !validRecordIDs(j.TenantID, j.ID) {
 		return fmt.Errorf("journal requires a valid non-empty id and tenant_id")
 	}
 	// Include the reference type so a payment settlement and its refund can
@@ -703,10 +822,18 @@ func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
 	if err != nil {
 		return err
 	}
-	return s.insert(ctx, "journal_entries", j.TenantID+"::"+j.ID, j.TenantID, j.ReferenceType+"::"+j.ReferenceID, raw)
+	var ref any
+	if j.ReferenceType != "" || j.ReferenceID != "" {
+		ref = j.ReferenceType + "::" + j.ReferenceID
+	}
+	return s.insert(ctx, "journal_entries", j.TenantID+"::"+j.ID, j.TenantID, ref, raw)
 }
 
 func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.JournalEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	records, err := listRecords(ctx, s, "journal_entries", f.TenantID, func(record *store.JournalEntry) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID) && (f.RefID == "" || record.ReferenceID == f.RefID)
 	})
@@ -718,6 +845,10 @@ func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.Jour
 }
 
 func (s *Store) GetJournalByReference(ctx context.Context, tenantID, referenceType, referenceID string) (*store.JournalEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	var raw string
 	query := fmt.Sprintf("SELECT payload FROM %s WHERE tenant_id=%s AND ref_key=%s", s.table("journal_entries"), s.ph(1), s.ph(2))
 	if err := s.scanRowRetryBusy(ctx, &raw, query, tenantID, referenceType+"::"+referenceID); err != nil {
@@ -737,6 +868,10 @@ func (s *Store) GetJournalByReference(ctx context.Context, tenantID, referenceTy
 }
 
 func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	ctx = ctxOrBackground(ctx)
 	var id string
 	err := s.scanRowRetryBusy(ctx, &id, fmt.Sprintf(`SELECT id FROM %s WHERE id=%s`, s.table("webhooks"), s.ph(1)), provider+"::"+eventKey)
 	if err != nil {
@@ -749,39 +884,55 @@ func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) 
 }
 
 func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if w == nil {
 		return fmt.Errorf("webhook record is nil")
 	}
-	if strings.TrimSpace(w.TenantID) == "" || strings.TrimSpace(w.ID) == "" ||
-		!utf8.ValidString(w.TenantID) || !utf8.ValidString(w.ID) {
+	if !validRecordIDs(w.TenantID, w.ID) {
 		return fmt.Errorf("webhook record requires a valid non-empty id and tenant_id")
+	}
+	if !validIDPart(w.Provider) || strings.Contains(w.Provider, "::") || strings.TrimSpace(w.EventKey) == "" {
+		return fmt.Errorf("webhook record requires a valid provider and event key")
 	}
 	return s.upsert(ctx, "webhooks", w.Provider+"::"+w.EventKey, w.TenantID, w.EventKey, w)
 }
 
 func (s *Store) SaveReconciliation(ctx context.Context, r *store.ReconciliationReport) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if r == nil {
 		return fmt.Errorf("reconciliation report is nil")
 	}
-	if strings.TrimSpace(r.TenantID) == "" || strings.TrimSpace(r.ID) == "" ||
-		!utf8.ValidString(r.TenantID) || !utf8.ValidString(r.ID) {
+	if !validRecordIDs(r.TenantID, r.ID) {
 		return fmt.Errorf("reconciliation report requires a valid non-empty id and tenant_id")
 	}
 	return s.upsert(ctx, "reconciliations", r.TenantID+"::"+r.ID, r.TenantID, r.Provider, r)
 }
 
 func (s *Store) ListReconciliations(ctx context.Context, f store.Filter) ([]*store.ReconciliationReport, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	return listRecords(ctx, s, "reconciliations", f.TenantID, func(record *store.ReconciliationReport) bool {
 		return (f.TenantID == "" || record.TenantID == f.TenantID)
 	})
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if entry == nil {
 		return fmt.Errorf("audit entry is nil")
 	}
-	if strings.TrimSpace(entry.TenantID) == "" || strings.TrimSpace(entry.ID) == "" ||
-		!utf8.ValidString(entry.TenantID) || !utf8.ValidString(entry.ID) {
+	if !validRecordIDs(entry.TenantID, entry.ID) {
 		return fmt.Errorf("audit entry requires a valid non-empty id and tenant_id")
 	}
 	raw, err := json.Marshal(entry)
@@ -795,6 +946,10 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	tbl := s.table("audit_log")
 	var rows *stdsql.Rows
 	var err error
@@ -827,6 +982,10 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	where := fmt.Sprintf(" FROM %s WHERE tenant_id=%s ORDER BY seq DESC", s.table("audit_log"), s.ph(1))
 	query := "SELECT payload" + where + " LIMIT 1"
 	switch s.opts.Dialect {
@@ -854,6 +1013,13 @@ func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEnt
 
 // AppendAuditAtomic allocates the next sequence and appends the linked entry.
 func (s *Store) AppendAuditAtomic(ctx context.Context, entry *store.AuditEntry, assign func(*store.AuditEntry) error) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
+	if assign == nil {
+		return fmt.Errorf("audit assign callback is nil")
+	}
 	if entry == nil {
 		return fmt.Errorf("audit entry is nil")
 	}

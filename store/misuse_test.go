@@ -8,6 +8,112 @@ import (
 	"github.com/villefridus-ii-gitau/kenya-payments/store/nosql"
 )
 
+func TestNilAndZeroStoresNeverPanic(t *testing.T) {
+	ctx := context.Background()
+	var ns *nosql.Store
+	if err := ns.SavePayment(ctx, &store.PaymentIntent{TenantID: "t", ID: "p1"}); err == nil {
+		t.Error("nil nosql store SavePayment must error")
+	}
+	if err := ns.Close(); err == nil {
+		t.Error("nil nosql store Close must error")
+	}
+	if got := ns.DriverInfo(); got != "nosql:nil" {
+		t.Errorf("nil nosql DriverInfo = %q", got)
+	}
+	if _, err := ns.GetPayment(ctx, "t", "p1"); err == nil {
+		t.Error("nil nosql GetPayment must error")
+	}
+	zero := &nosql.Store{}
+	if err := zero.SavePayment(ctx, &store.PaymentIntent{TenantID: "t", ID: "p1"}); err == nil {
+		t.Error("zero nosql store must error")
+	}
+	if got := zero.DriverInfo(); got != "nosql:nil" {
+		t.Errorf("zero nosql DriverInfo = %q", got)
+	}
+	// Typed-nil collection store falls back to memory instead of panicking.
+	var nilCol *fakeCol
+	typedNil := nosql.New(nilCol)
+	if err := typedNil.SavePayment(ctx, &store.PaymentIntent{TenantID: "t", ID: "p1"}); err != nil {
+		t.Errorf("typed-nil collection should default to memory: %v", err)
+	}
+	if _, err := typedNil.GetPayment(ctx, "t", "p1"); err != nil {
+		t.Errorf("typed-nil collection fallback should serve reads: %v", err)
+	}
+	// Nil context must not panic.
+	st := nosql.NewMemoryStore()
+	defer st.Close()
+	if err := st.SavePayment(nil, &store.PaymentIntent{TenantID: "t", ID: "p1"}); err != nil {
+		t.Errorf("nil ctx SavePayment = %v", err)
+	}
+	if _, err := st.GetPayment(nil, "t", "p1"); err != nil {
+		t.Errorf("nil ctx GetPayment = %v", err)
+	}
+	// Use after close errors instead of silently succeeding.
+	mem := nosql.NewMemoryStore()
+	if err := mem.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.SavePayment(ctx, &store.PaymentIntent{TenantID: "t", ID: "p2"}); err == nil {
+		t.Error("save after close must error")
+	}
+	if err := mem.Close(); err != nil {
+		t.Errorf("second Close must be idempotent: %v", err)
+	}
+	// Nil provider operation references.
+	var op *store.ProviderOperation
+	if op.References() != nil {
+		t.Error("nil ProviderOperation.References must be nil, not panic")
+	}
+}
+
+func TestSplitStoreDelegatesCapabilitiesAndDoesNotMutate(t *testing.T) {
+	ctx := context.Background()
+	auditOnly := &store.SplitStore{Audit: nosql.NewMemoryStore()}
+	if err := auditOnly.SavePayment(ctx, &store.PaymentIntent{TenantID: "t", ID: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	if auditOnly.Primary != nil {
+		t.Fatal("primary() must not mutate the SplitStore (data race)")
+	}
+	withSQL := &store.SplitStore{Primary: nosql.NewMemoryStore()}
+	// nosql memory does not implement OperationReserver; the delegation
+	// must fail with an error, not a panic or a false capability claim.
+	if _, ok := any(withSQL).(store.OperationReserver); !ok {
+		t.Fatal("SplitStore must structurally implement OperationReserver")
+	}
+	if err := withSQL.ReservePayment(ctx, &store.PaymentIntent{TenantID: "t", ID: "p1"}); err == nil {
+		t.Fatal("memory primary does not support reservations; must error")
+	}
+}
+
+func TestStoreRejectsPaddedAndControlCharacterIDs(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	defer st.Close()
+	for _, tc := range []store.PaymentIntent{
+		{TenantID: " gck", ID: "p1"},
+		{TenantID: "gck", ID: " p1"},
+		{TenantID: "gck\x00x", ID: "p1"},
+		{TenantID: "gck", ID: "p\x01"},
+		{TenantID: "gck", ID: string(make([]byte, 200))},
+	} {
+		p := tc
+		if err := st.SavePayment(ctx, &p); err == nil {
+			t.Errorf("payment %+q must be rejected", p.TenantID+"|"+p.ID[:min(8, len(p.ID))])
+		}
+	}
+	// Empty-tenant point lookups must not leak another tenant's record.
+	if err := st.SavePayment(ctx, &store.PaymentIntent{TenantID: "victim", ID: "p1", IdempotencyKey: "K1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetPaymentByIdempotencyKey(ctx, "", "K1"); err == nil {
+		t.Fatal("empty-tenant idempotency lookup must not return another tenant's payment")
+	}
+	if _, err := st.GetPaymentByIdempotencyKey(ctx, "victim", "K1"); err != nil {
+		t.Fatalf("own-tenant lookup failed: %v", err)
+	}
+}
+
 func TestStoresRejectNilAndUnidentifiedRecords(t *testing.T) {
 	ctx := context.Background()
 	st := nosql.NewMemoryStore()
@@ -105,3 +211,11 @@ func TestSplitStoreWithoutPrimaryDoesNotPanic(t *testing.T) {
 		t.Fatalf("fallback to audit store failed: %v", err)
 	}
 }
+
+type fakeCol struct{}
+
+func (*fakeCol) Put(context.Context, string, string, []byte) error   { return nil }
+func (*fakeCol) Get(context.Context, string, string) ([]byte, error) { return nil, store.ErrNotFound }
+func (*fakeCol) List(context.Context, string) ([][]byte, error)      { return nil, nil }
+func (*fakeCol) Close() error                                        { return nil }
+func (*fakeCol) Name() string                                        { return "fake" }

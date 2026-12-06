@@ -46,6 +46,9 @@ func ProviderOperationKey(parts ...string) string {
 
 // References returns the identifiers a provider can use in a result callback.
 func (p *ProviderOperation) References() []string {
+	if p == nil {
+		return nil
+	}
 	refs := make([]string, 0, 3)
 	for _, value := range []string{p.OriginatorConversationID, p.ProviderOriginatorID, p.ConversationID} {
 		if value != "" && !slices.Contains(refs, value) {

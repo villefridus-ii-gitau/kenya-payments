@@ -7,6 +7,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"fmt"
+	"io"
 	"net/url"
 	"reflect"
 	"strings"
@@ -88,6 +89,7 @@ type PaymentHub struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	closers   []io.Closer
 	// CardSecret verifies card gateway webhook HMACs. Empty disables the
 	// endpoint (fail closed) rather than accepting unsigned deliveries.
 	CardSecret string
@@ -309,10 +311,12 @@ func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
 	if isNil(caps.AirtelTx) {
 		caps.AirtelTx = nil
 	}
+	var closers []io.Closer
 	var airtel *gateway.AirtelMoney
 	airtelSecret := cfg.AirtelWebhookSecret
 	if cfg.Airtel != nil {
 		airtel = gateway.NewAirtelMoney(*cfg.Airtel)
+		closers = append(closers, airtel)
 		if caps.Airtel == nil {
 			caps.Airtel = airtel
 		}
@@ -331,6 +335,7 @@ func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
 	}
 	if cfg.Mpesa != nil && cfg.Mpesa.ConsumerKey != "" {
 		mp := gateway.NewMpesaDaraja(*cfg.Mpesa)
+		closers = append(closers, mp)
 		if stk == nil {
 			stk = mp
 		}
@@ -364,7 +369,9 @@ func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
 	if cfg.Card != nil {
 		cardSecret = cfg.Card.WebhookSecret
 		if card == nil && (cfg.Card.Endpoint != "" || cfg.Card.Paystack) {
-			card = gateway.NewCardGateway(*cfg.Card)
+			cg := gateway.NewCardGateway(*cfg.Card)
+			card = cg
+			closers = append(closers, cg)
 		}
 		if cfg.Card.Paystack {
 			paystackWebhook = gateway.NewPaystackWebhookVerifier(*cfg.Card)
@@ -391,6 +398,7 @@ func NewContext(ctx context.Context, cfg Config) (*PaymentHub, error) {
 		APIAuthToken: cfg.APIAuthToken, AllowUnauthenticatedMutations: cfg.AllowUnauthenticatedMutations,
 		AllowUnauthenticatedWebhooks: cfg.AllowUnauthenticatedWebhooks,
 		AirtelWebhookSecret:          airtelSecret, Airtel: airtel,
+		closers: closers,
 	}, nil
 }
 
@@ -414,6 +422,11 @@ func (h *PaymentHub) Close() error {
 		return nil
 	}
 	h.closeOnce.Do(func() {
+		for _, closer := range h.closers {
+			if !isNil(closer) {
+				_ = closer.Close()
+			}
+		}
 		if !isNil(h.Store) {
 			h.closeErr = h.Store.Close()
 		}

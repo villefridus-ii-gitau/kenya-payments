@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -38,7 +39,7 @@ func indexKey(parts ...string) string {
 }
 
 func New(col CollectionStore) *Store {
-	if col == nil {
+	if isNilCol(col) {
 		// A nil custom collection is a configuration mistake; defaulting to
 		// the in-memory adapter avoids a panic on the first operation.
 		col = newMemCol()
@@ -47,16 +48,93 @@ func New(col CollectionStore) *Store {
 }
 func NewMemoryStore() *Store { return New(newMemCol()) }
 
-func (s *Store) Migrate(context.Context) error { return nil }
-func (s *Store) Close() error                  { return s.col.Close() }
-func (s *Store) DriverInfo() string            { return "nosql:" + s.col.Name() }
+var errStoreNotConfigured = errors.New("nosql store is not configured")
+
+func isNilCol(col CollectionStore) bool {
+	if col == nil {
+		return true
+	}
+	rv := reflect.ValueOf(col)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// ready guards every exported method against nil/zero receivers and
+// typed-nil collection stores, which otherwise panic on first use.
+func (s *Store) ready() error {
+	if s == nil || isNilCol(s.col) {
+		return errStoreNotConfigured
+	}
+	return nil
+}
+
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// validIDPart rejects empty, whitespace-padded, overlong, non-UTF-8 and
+// control-character identifiers. Padded IDs are rejected (not trimmed)
+// because a padded tenant/id silently forms a shadow record that trimmed
+// lookups can never see, and control characters (notably NUL) corrupt the
+// "::"-joined composite keys used for indexing.
+func validIDPart(s string) bool {
+	if s == "" || len(s) > 128 || strings.TrimSpace(s) != s || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validRecordIDs(tenantID, id string) bool {
+	return validIDPart(tenantID) && validIDPart(id)
+}
+
+func (s *Store) Migrate(ctx context.Context) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
+	if err := s.ready(); err != nil {
+		return err
+	}
+	_ = ctxOrBackground(ctx)
+	return nil
+}
+
+func (s *Store) Close() error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	return s.col.Close()
+}
+
+func (s *Store) DriverInfo() string {
+	if s.ready() != nil {
+		return "nosql:nil"
+	}
+	return "nosql:" + s.col.Name()
+}
 
 func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if p == nil {
 		return fmt.Errorf("payment is nil")
 	}
-	if strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.ID) == "" ||
-		!utf8.ValidString(p.TenantID) || !utf8.ValidString(p.ID) {
+	if !validRecordIDs(p.TenantID, p.ID) {
 		return fmt.Errorf("payment requires a valid non-empty id and tenant_id")
 	}
 	s.mu.Lock()
@@ -78,6 +156,10 @@ func (s *Store) SavePayment(ctx context.Context, p *store.PaymentIntent) error {
 }
 
 func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	b, err := s.col.Get(ctx, "payments", tenantID+"::"+id)
@@ -95,6 +177,13 @@ func (s *Store) GetPayment(ctx context.Context, tenantID, id string) (*store.Pay
 }
 
 func (s *Store) GetPaymentByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, store.ErrNotFound
+	}
 	if key == "" {
 		return nil, store.ErrNotFound
 	}
@@ -118,6 +207,10 @@ func (s *Store) GetPaymentByIdempotencyKey(ctx context.Context, tenantID, key st
 }
 
 func (s *Store) GetPaymentByCheckoutRequestID(ctx context.Context, cid string) (*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	if cid == "" {
 		return nil, store.ErrNotFound
 	}
@@ -143,6 +236,13 @@ func (s *Store) GetPaymentByCheckoutRequestID(ctx context.Context, cid string) (
 }
 
 func (s *Store) GetPaymentByOrderRef(ctx context.Context, tenantID, orderRef string) (*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, store.ErrNotFound
+	}
 	if orderRef == "" {
 		return nil, store.ErrNotFound
 	}
@@ -166,17 +266,21 @@ func (s *Store) GetPaymentByOrderRef(ctx context.Context, tenantID, orderRef str
 }
 
 func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.PaymentIntent, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "payments")
 	if err != nil {
 		return nil, err
 	}
-	var out []*store.PaymentIntent
+	out := make([]*store.PaymentIntent, 0)
 	for _, b := range rows {
 		var p store.PaymentIntent
-		if json.Unmarshal(b, &p) != nil {
-			continue
+		if err := json.Unmarshal(b, &p); err != nil {
+			return nil, fmt.Errorf("corrupt stored record: %w", err)
 		}
 		if f.TenantID != "" && p.TenantID != f.TenantID {
 			continue
@@ -194,11 +298,14 @@ func (s *Store) ListPayments(ctx context.Context, f store.Filter) ([]*store.Paym
 }
 
 func (s *Store) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if inv == nil {
 		return fmt.Errorf("invoice is nil")
 	}
-	if strings.TrimSpace(inv.TenantID) == "" || strings.TrimSpace(inv.ID) == "" ||
-		!utf8.ValidString(inv.TenantID) || !utf8.ValidString(inv.ID) {
+	if !validRecordIDs(inv.TenantID, inv.ID) {
 		return fmt.Errorf("invoice requires a valid non-empty id and tenant_id")
 	}
 	s.mu.Lock()
@@ -207,6 +314,10 @@ func (s *Store) SaveInvoice(ctx context.Context, inv *store.Invoice) error {
 }
 
 func (s *Store) GetInvoice(ctx context.Context, tenantID, id string) (*store.Invoice, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	b, err := s.col.Get(ctx, "invoices", tenantID+"::"+id)
@@ -224,16 +335,23 @@ func (s *Store) GetInvoice(ctx context.Context, tenantID, id string) (*store.Inv
 }
 
 func (s *Store) ListInvoices(ctx context.Context, f store.Filter) ([]*store.Invoice, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "invoices")
 	if err != nil {
 		return nil, err
 	}
-	var out []*store.Invoice
+	out := make([]*store.Invoice, 0)
 	for _, b := range rows {
 		var inv store.Invoice
-		if json.Unmarshal(b, &inv) == nil && (f.TenantID == "" || inv.TenantID == f.TenantID) {
+		if err := json.Unmarshal(b, &inv); err != nil {
+			return nil, fmt.Errorf("corrupt stored record: %w", err)
+		}
+		if f.TenantID == "" || inv.TenantID == f.TenantID {
 			out = append(out, &inv)
 		}
 	}
@@ -241,11 +359,14 @@ func (s *Store) ListInvoices(ctx context.Context, f store.Filter) ([]*store.Invo
 }
 
 func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if p == nil {
 		return fmt.Errorf("payout is nil")
 	}
-	if strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.ID) == "" ||
-		!utf8.ValidString(p.TenantID) || !utf8.ValidString(p.ID) {
+	if !validRecordIDs(p.TenantID, p.ID) {
 		return fmt.Errorf("payout requires a valid non-empty id and tenant_id")
 	}
 	s.mu.Lock()
@@ -254,6 +375,10 @@ func (s *Store) SavePayout(ctx context.Context, p *store.Payout) error {
 }
 
 func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payout, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	b, err := s.col.Get(ctx, "payouts", tenantID+"::"+id)
@@ -271,6 +396,13 @@ func (s *Store) GetPayout(ctx context.Context, tenantID, id string) (*store.Payo
 }
 
 func (s *Store) GetPayoutByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.Payout, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, store.ErrNotFound
+	}
 	if key == "" {
 		return nil, store.ErrNotFound
 	}
@@ -287,16 +419,23 @@ func (s *Store) GetPayoutByIdempotencyKey(ctx context.Context, tenantID, key str
 }
 
 func (s *Store) ListPayouts(ctx context.Context, f store.Filter) ([]*store.Payout, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "payouts")
 	if err != nil {
 		return nil, err
 	}
-	var out []*store.Payout
+	out := make([]*store.Payout, 0)
 	for _, b := range rows {
 		var p store.Payout
-		if json.Unmarshal(b, &p) == nil && (f.TenantID == "" || p.TenantID == f.TenantID) {
+		if err := json.Unmarshal(b, &p); err != nil {
+			return nil, fmt.Errorf("corrupt stored record: %w", err)
+		}
+		if f.TenantID == "" || p.TenantID == f.TenantID {
 			out = append(out, &p)
 		}
 	}
@@ -304,11 +443,14 @@ func (s *Store) ListPayouts(ctx context.Context, f store.Filter) ([]*store.Payou
 }
 
 func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if j == nil {
 		return fmt.Errorf("journal is nil")
 	}
-	if strings.TrimSpace(j.TenantID) == "" || strings.TrimSpace(j.ID) == "" ||
-		!utf8.ValidString(j.TenantID) || !utf8.ValidString(j.ID) {
+	if !validRecordIDs(j.TenantID, j.ID) {
 		return fmt.Errorf("journal requires a valid non-empty id and tenant_id")
 	}
 	s.mu.Lock()
@@ -317,16 +459,23 @@ func (s *Store) SaveJournal(ctx context.Context, j *store.JournalEntry) error {
 }
 
 func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.JournalEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "journals")
 	if err != nil {
 		return nil, err
 	}
-	var out []*store.JournalEntry
+	out := make([]*store.JournalEntry, 0)
 	for _, b := range rows {
 		var j store.JournalEntry
-		if json.Unmarshal(b, &j) == nil && (f.TenantID == "" || j.TenantID == f.TenantID) {
+		if err := json.Unmarshal(b, &j); err != nil {
+			return nil, fmt.Errorf("corrupt stored record: %w", err)
+		}
+		if f.TenantID == "" || j.TenantID == f.TenantID {
 			if f.RefID == "" || j.ReferenceID == f.RefID {
 				out = append(out, &j)
 			}
@@ -337,6 +486,10 @@ func (s *Store) ListJournals(ctx context.Context, f store.Filter) ([]*store.Jour
 }
 
 func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	doc, err := s.col.Get(ctx, "webhooks", provider+"::"+eventKey)
@@ -353,12 +506,18 @@ func (s *Store) HasWebhookEvent(ctx context.Context, provider, eventKey string) 
 }
 
 func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if w == nil {
 		return fmt.Errorf("webhook record is nil")
 	}
-	if strings.TrimSpace(w.TenantID) == "" || strings.TrimSpace(w.ID) == "" ||
-		!utf8.ValidString(w.TenantID) || !utf8.ValidString(w.ID) {
+	if !validRecordIDs(w.TenantID, w.ID) {
 		return fmt.Errorf("webhook record requires a valid non-empty id and tenant_id")
+	}
+	if !validIDPart(w.Provider) || strings.Contains(w.Provider, "::") || strings.TrimSpace(w.EventKey) == "" {
+		return fmt.Errorf("webhook record requires a valid provider and event key")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -370,11 +529,14 @@ func (s *Store) SaveWebhookEvent(ctx context.Context, w *store.WebhookRecord) er
 }
 
 func (s *Store) SaveReconciliation(ctx context.Context, r *store.ReconciliationReport) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if r == nil {
 		return fmt.Errorf("reconciliation report is nil")
 	}
-	if strings.TrimSpace(r.TenantID) == "" || strings.TrimSpace(r.ID) == "" ||
-		!utf8.ValidString(r.TenantID) || !utf8.ValidString(r.ID) {
+	if !validRecordIDs(r.TenantID, r.ID) {
 		return fmt.Errorf("reconciliation report requires a valid non-empty id and tenant_id")
 	}
 	s.mu.Lock()
@@ -383,16 +545,23 @@ func (s *Store) SaveReconciliation(ctx context.Context, r *store.ReconciliationR
 }
 
 func (s *Store) ListReconciliations(ctx context.Context, f store.Filter) ([]*store.ReconciliationReport, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "reconciliations")
 	if err != nil {
 		return nil, err
 	}
-	var out []*store.ReconciliationReport
+	out := make([]*store.ReconciliationReport, 0)
 	for _, b := range rows {
 		var r store.ReconciliationReport
-		if json.Unmarshal(b, &r) == nil && (f.TenantID == "" || r.TenantID == f.TenantID) {
+		if err := json.Unmarshal(b, &r); err != nil {
+			return nil, fmt.Errorf("corrupt stored record: %w", err)
+		}
+		if f.TenantID == "" || r.TenantID == f.TenantID {
 			out = append(out, &r)
 		}
 	}
@@ -400,11 +569,14 @@ func (s *Store) ListReconciliations(ctx context.Context, f store.Filter) ([]*sto
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
 	if entry == nil {
 		return fmt.Errorf("audit entry is nil")
 	}
-	if strings.TrimSpace(entry.TenantID) == "" || strings.TrimSpace(entry.ID) == "" ||
-		!utf8.ValidString(entry.TenantID) || !utf8.ValidString(entry.ID) {
+	if !validRecordIDs(entry.TenantID, entry.ID) {
 		return fmt.Errorf("audit entry requires a valid non-empty id and tenant_id")
 	}
 	s.mu.Lock()
@@ -413,13 +585,17 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, "audit")
 	if err != nil {
 		return nil, err
 	}
-	var out []*store.AuditEntry
+	out := make([]*store.AuditEntry, 0)
 	for _, b := range rows {
 		var a store.AuditEntry
 		decoder := json.NewDecoder(bytes.NewReader(b))
@@ -436,6 +612,10 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx = ctxOrBackground(ctx)
 	list, err := s.ListAudit(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
@@ -475,16 +655,30 @@ func (s *Store) putTenant(ctx context.Context, collection, tenantID, id string, 
 }
 
 type memCol struct {
-	mu   sync.RWMutex
-	cols map[string]map[string][]byte
+	mu     sync.RWMutex
+	cols   map[string]map[string][]byte
+	closed bool
 }
+
+var errMemColClosed = errors.New("memory collection store is closed")
 
 func newMemCol() *memCol       { return &memCol{cols: map[string]map[string][]byte{}} }
 func (m *memCol) Name() string { return "memory" }
-func (m *memCol) Close() error { return nil }
+func (m *memCol) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	return nil
+}
 func (m *memCol) Put(_ context.Context, col, id string, doc []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return errMemColClosed
+	}
+	if m.cols == nil {
+		m.cols = map[string]map[string][]byte{}
+	}
 	if m.cols[col] == nil {
 		m.cols[col] = map[string][]byte{}
 	}
@@ -496,6 +690,9 @@ func (m *memCol) Put(_ context.Context, col, id string, doc []byte) error {
 func (m *memCol) Get(_ context.Context, col, id string) ([]byte, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.closed {
+		return nil, errMemColClosed
+	}
 	if m.cols[col] == nil {
 		return nil, store.ErrNotFound
 	}
@@ -510,6 +707,9 @@ func (m *memCol) Get(_ context.Context, col, id string) ([]byte, error) {
 func (m *memCol) List(_ context.Context, col string) ([][]byte, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.closed {
+		return nil, errMemColClosed
+	}
 	if m.cols[col] == nil {
 		return nil, nil
 	}
@@ -525,11 +725,17 @@ func (m *memCol) List(_ context.Context, col string) ([][]byte, error) {
 // AppendAuditAtomic holds the store mutex for the whole read-modify-write so
 // two Logger instances sharing the store cannot allocate the same sequence.
 func (s *Store) AppendAuditAtomic(ctx context.Context, entry *store.AuditEntry, assign func(*store.AuditEntry) error) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx = ctxOrBackground(ctx)
+	if assign == nil {
+		return fmt.Errorf("audit assign callback is nil")
+	}
 	if entry == nil {
 		return fmt.Errorf("audit entry is nil")
 	}
-	if strings.TrimSpace(entry.TenantID) == "" || strings.TrimSpace(entry.ID) == "" ||
-		!utf8.ValidString(entry.TenantID) || !utf8.ValidString(entry.ID) {
+	if !validRecordIDs(entry.TenantID, entry.ID) {
 		return fmt.Errorf("audit entry requires a valid non-empty id and tenant_id")
 	}
 	if s == nil || s.col == nil {
