@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -63,6 +64,71 @@ func TestNilAndZeroGatewayAdaptersNeverPanic(t *testing.T) {
 	airtel := NewAirtelMoney(AirtelConfig{Token: "tok", BaseURL: "https://api.example.com"})
 	if _, err := airtel.InitiateSTKPush(nil, STKRequest{AmountKES: -1, MSISDN: "0712345678"}); err == nil {
 		t.Fatal("invalid Airtel amount must error with nil ctx")
+	}
+}
+
+func TestCallbackIntegrityHardening(t *testing.T) {
+	// STK: NaN/Inf amounts, duplicates with differing values, oversized.
+	nanCB := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"W1","ResultCode":0,"CallbackMetadata":{"Item":[{"Name":"Amount","Value":"NaN"}]}}}}`)
+	if _, err := ParseSTKCallback(nanCB); err == nil {
+		t.Fatal("NaN STK amount must be rejected by the parser")
+	}
+	dupCB := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"W1","ResultCode":0,"CallbackMetadata":{"Item":[{"Name":"Amount","Value":100},{"Name":" amount ","Value":999}]}}}}`)
+	if _, err := ParseSTKCallback(dupCB); err == nil {
+		t.Fatal("conflicting duplicate Amount items must be rejected")
+	}
+	okCB := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":" W1 ","ResultCode":0,"CallbackMetadata":{"Item":[{"Name":"Amount","Value":"1,500.00"},{"Name":"MpesaReceiptNumber","Value":"R1"}]}}}}`)
+	cb, err := ParseSTKCallback(okCB)
+	if err != nil || !cb.AmountPresent || cb.AmountKES != 1500 || cb.CheckoutRequestID != "W1" {
+		t.Fatalf("grouped amount/trimmed ID = %+v err=%v", cb, err)
+	}
+	noAmountCB := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"W1","ResultCode":0,"CallbackMetadata":{"Item":[{"Name":"MpesaReceiptNumber","Value":"R1"}]}}}}`)
+	cb, err = ParseSTKCallback(noAmountCB)
+	if err != nil || cb.AmountPresent {
+		t.Fatalf("absent amount must be tracked, got %+v err=%v", cb, err)
+	}
+	huge := append([]byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"`), []byte(strings.Repeat("x", (1<<20)+1))...)
+	if _, err := ParseSTKCallback(huge); err == nil {
+		t.Fatal("oversized STK callback must be rejected")
+	}
+	// Result params: duplicate conflicting keys and case-variant amounts.
+	dupRes := []byte(`{"Result":{"ConversationID":"C1","ResultCode":0,"ResultParameters":{"ResultParameter":[{"Key":"TransactionAmount","Value":"100"},{"Key":" transactionamount ","Value":"999"}]}}}`)
+	if _, err := ParseResultCallback(dupRes); err == nil {
+		t.Fatal("conflicting duplicate result parameters must be rejected")
+	}
+	lowerRes := []byte(`{"Result":{"ConversationID":"C1","ResultCode":0,"ResultParameters":{"ResultParameter":[{"Key":"transactionamount","Value":"100.00"}]}}}`)
+	res, err := ParseResultCallback(lowerRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cents, present, err := res.AmountCents("TransactionAmount"); err != nil || !present || cents != 10000 {
+		t.Fatalf("case-variant amount lookup = %d %v %v", cents, present, err)
+	}
+	// C2B: bogus callback type, conflicting amount aliases, non-KES.
+	if _, err := ParseC2BCallback([]byte(`{"CallbackType":"Bogus","TransID":"T1","TransAmount":"100.00"}`)); err == nil {
+		t.Fatal("bogus C2B CallbackType must not settle as Confirmation")
+	}
+	if _, err := ParseC2BCallback([]byte(`{"TransID":"T1","TransAmount":"100.00","TransAmountNumeric":"999.99"}`)); err == nil {
+		t.Fatal("conflicting C2B amount aliases must be rejected")
+	}
+	if _, err := ParseC2BCallback([]byte(`{"TransID":"T1","TransAmount":"100.00","Currency":"USD"}`)); err == nil {
+		t.Fatal("non-KES C2B currency must be rejected")
+	}
+	// Airtel: bool/object IDs are not identifiers; amount presence tracked;
+	// unknown statuses are neither success nor failure.
+	if _, err := ParseAirtelCallback([]byte(`{"transactionId":true,"status":"SUCCESS"}`)); err == nil {
+		t.Fatal("boolean Airtel transaction ID must be rejected")
+	}
+	acb, err := ParseAirtelCallback([]byte(`{"transaction":{"id":"AT1","status":"SUCCESFUL"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acb.AmountPresent || acb.Succeeded() || acb.Failed() {
+		t.Fatalf("unknown status must be neither succeeded nor failed: %+v", acb)
+	}
+	failed, _ := ParseAirtelCallback([]byte(`{"transaction":{"id":"AT1","status":"TF"}}`))
+	if !failed.Failed() || failed.Succeeded() {
+		t.Fatalf("TF must be a recognized failure: %+v", failed)
 	}
 }
 

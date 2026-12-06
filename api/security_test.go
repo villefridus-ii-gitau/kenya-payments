@@ -95,7 +95,7 @@ func TestMpesaWebhookAuthentication(t *testing.T) {
 	}
 	body, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
 		"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
-		"CallbackMetadata": map[string]any{"Item": []map[string]any{{"Name": "MpesaReceiptNumber", "Value": "WHSEC1"}}},
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{{"Name": "Amount", "Value": 100}, {"Name": "MpesaReceiptNumber", "Value": "WHSEC1"}}},
 	}}})
 
 	post := func(setup func(*http.Request)) int {

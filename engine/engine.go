@@ -387,13 +387,30 @@ func (e *Engine) handleMpesaSTKCallback(ctx context.Context, parsed *gateway.Par
 	now := time.Now().UTC()
 	pi.UpdatedAt = now
 	if parsed.ResultCode == 0 {
-		if err := validateCallbackAmount(pi.AmountCents, parsed.AmountKES); err != nil {
+		// A successful Daraja callback always carries Amount, the Mpesa
+		// receipt number and the payer phone. Settling without them
+		// (the old optional-metadata behavior) booked the stored amount
+		// with no verification against what the provider reported.
+		cbErr := validateCallbackAmount(pi.AmountCents, parsed.AmountKES)
+		if cbErr == nil && !parsed.AmountPresent {
+			cbErr = fmt.Errorf("%w: success callback is missing Amount", money.ErrAmountMismatch)
+		}
+		if cbErr == nil && strings.TrimSpace(parsed.MpesaReceipt) == "" {
+			cbErr = fmt.Errorf("%w: success callback is missing MpesaReceiptNumber", money.ErrAmountMismatch)
+		}
+		if cbErr == nil && strings.TrimSpace(parsed.PhoneNumber) != "" {
+			phone, perr := money.NormalizeKenyanMSISDN(parsed.PhoneNumber)
+			if perr != nil || phone != pi.CustomerPhone {
+				cbErr = fmt.Errorf("%w: callback phone does not match the payment phone", money.ErrAmountMismatch)
+			}
+		}
+		if cbErr != nil {
 			pi.Status = store.StatusFailed
-			pi.FailureReason = err.Error()
+			pi.FailureReason = cbErr.Error()
 			if saveErr := e.store.SavePayment(ctx, pi); saveErr != nil {
 				return nil, false, saveErr
 			}
-			return nil, false, err
+			return nil, false, cbErr
 		}
 		if err := e.settlePayment(ctx, pi, parsed.MpesaReceipt); err != nil {
 			return nil, false, err

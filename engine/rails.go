@@ -539,7 +539,7 @@ func (e *Engine) handleAirtelCallback(ctx context.Context, tenantID string, cb *
 	case "TIP", "PENDING", "PROCESSING", "IN_PROGRESS", "IN PROGRESS":
 		return pi, false, nil
 	}
-	if !cb.Succeeded() {
+	if cb.Failed() {
 		pi.Status, pi.FailureReason = store.StatusFailed, firstNonBlank(cb.ResultDesc, cb.Status)
 		pi.UpdatedAt = time.Now().UTC()
 		if err := e.store.SavePayment(ctx, pi); err != nil {
@@ -553,13 +553,30 @@ func (e *Engine) handleAirtelCallback(ctx context.Context, tenantID string, cb *
 		}
 		return pi, false, nil
 	}
-	if cb.AmountCents > 0 && cb.AmountCents != pi.AmountCents {
+	if !cb.Succeeded() {
+		// Unknown status words (including provider typos) must not
+		// terminally fail the payment: leave it pending so a corrected
+		// redelivery can still settle it.
+		return nil, false, fmt.Errorf("unrecognized Airtel callback status %q", cb.Status)
+	}
+	if !cb.AmountPresent || cb.AmountCents != pi.AmountCents {
 		pi.Status, pi.FailureReason = store.StatusFailed, fmt.Sprintf("%v: callback %d cents, stored %d cents", money.ErrAmountMismatch, cb.AmountCents, pi.AmountCents)
 		pi.UpdatedAt = time.Now().UTC()
 		if err := e.store.SavePayment(ctx, pi); err != nil {
 			return nil, false, err
 		}
 		return nil, false, fmt.Errorf("%w: callback %d cents, stored %d cents", money.ErrAmountMismatch, cb.AmountCents, pi.AmountCents)
+	}
+	if strings.TrimSpace(cb.MSISDN) != "" {
+		phone, perr := money.NormalizeKenyanMSISDN(cb.MSISDN)
+		if perr != nil || phone != pi.CustomerPhone {
+			pi.Status, pi.FailureReason = store.StatusFailed, fmt.Sprintf("%v: callback phone does not match the payment phone", money.ErrAmountMismatch)
+			pi.UpdatedAt = time.Now().UTC()
+			if err := e.store.SavePayment(ctx, pi); err != nil {
+				return nil, false, err
+			}
+			return nil, false, fmt.Errorf("%w: callback phone does not match the payment phone", money.ErrAmountMismatch)
+		}
 	}
 	if err := e.settlePayment(ctx, pi, cb.TransactionID); err != nil {
 		return nil, false, err
@@ -674,7 +691,7 @@ func (e *Engine) findPaymentByRef(ctx context.Context, tenantID, externalRef, al
 		// Only provider-assigned / caller-visible payment identifiers may
 		// match a callback. Idempotency keys are private to the caller and must
 		// never let a webhook settle an unrelated payment.
-		matchExternal := externalRef != "" && (p.ExternalRef == externalRef || altRef != "" && p.Rail == store.RailAirtelMoney && p.ID == externalRef)
+		matchExternal := externalRef != "" && (p.ExternalRef == externalRef || altRef != "" && p.Rail == store.RailAirtelMoney && p.ID == altRef)
 		matchAlternate := altRef != "" && (p.CheckoutRequestID == altRef || !e.caps.Production && p.OrderReference == altRef)
 		if matchExternal || matchAlternate {
 			return p, nil

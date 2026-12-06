@@ -89,6 +89,7 @@ func TestLateCallbackCannotResettleRefundedPayment(t *testing.T) {
 		raw, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
 			"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
 			"CallbackMetadata": map[string]any{"Item": []map[string]any{
+				{"Name": "Amount", "Value": 1000},
 				{"Name": "MpesaReceiptNumber", "Value": receipt},
 			}},
 		}}})
@@ -242,6 +243,108 @@ func TestNilAndZeroEngineNeverPanic(t *testing.T) {
 	built := New(nil, nil, nil, nil, nil, nil)
 	if _, err := built.InitiateSTKPush(nil, validSTK); err != nil {
 		t.Fatalf("nil-ctx STKPush on built engine should succeed via mock: %v", err)
+	}
+}
+
+func TestSuccessCallbacksRequireAmountReceiptAndPhone(t *testing.T) {
+	ctx := context.Background()
+	mk := func(t *testing.T) (*Engine, *store.PaymentIntent) {
+		t.Helper()
+		e := New(nosql.NewMemoryStore(), nil, nil, nil, nil, nil)
+		pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+			TenantID: "t", OrderReference: "ORD-CB", Phone: "0712345678", AmountCents: 100000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e, pi
+	}
+	stk := func(checkout string, items []map[string]any) []byte {
+		raw, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
+			"CheckoutRequestID": checkout, "ResultCode": 0,
+			"CallbackMetadata": map[string]any{"Item": items},
+		}}})
+		return raw
+	}
+	base := []map[string]any{{"Name": "Amount", "Value": 1000}, {"Name": "MpesaReceiptNumber", "Value": "R1"}}
+
+	// Missing Amount: must fail the payment, not settle it.
+	e, pi := mk(t)
+	noAmount := []map[string]any{{"Name": "MpesaReceiptNumber", "Value": "R1"}}
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, stk(pi.CheckoutRequestID, noAmount)); !errors.Is(err, money.ErrAmountMismatch) {
+		t.Fatalf("missing-amount success err = %v", err)
+	}
+	got, _ := e.store.GetPayment(ctx, "t", pi.ID)
+	if got.Status != store.StatusFailed {
+		t.Fatalf("missing-amount callback must fail the payment, got %s", got.Status)
+	}
+
+	// Missing receipt.
+	e, pi = mk(t)
+	noReceipt := []map[string]any{{"Name": "Amount", "Value": 1000}}
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, stk(pi.CheckoutRequestID, noReceipt)); !errors.Is(err, money.ErrAmountMismatch) {
+		t.Fatalf("missing-receipt success err = %v", err)
+	}
+
+	// Wrong payer phone.
+	e, pi = mk(t)
+	wrongPhone := append(append([]map[string]any{}, base...), map[string]any{"Name": "PhoneNumber", "Value": 254700000000})
+	if _, _, err := e.HandleMpesaSTKCallback(ctx, stk(pi.CheckoutRequestID, wrongPhone)); !errors.Is(err, money.ErrAmountMismatch) {
+		t.Fatalf("wrong-phone success err = %v", err)
+	}
+
+	// Correct phone settles.
+	e, pi = mk(t)
+	withPhone := append(append([]map[string]any{}, base...), map[string]any{"Name": "PhoneNumber", "Value": 254712345678})
+	settled, _, err := e.HandleMpesaSTKCallback(ctx, stk(pi.CheckoutRequestID, withPhone))
+	if err != nil || settled.Status != store.StatusSucceeded {
+		t.Fatalf("correct phone should settle: %+v err=%v", settled, err)
+	}
+}
+
+func TestAirtelCallbackRequiresAmountAndRecognizedStatus(t *testing.T) {
+	ctx := context.Background()
+	mk := func(t *testing.T) (*Engine, *store.PaymentIntent) {
+		t.Helper()
+		e := New(nosql.NewMemoryStore(), nil, nil, nil, nil, nil)
+		pi, err := e.InitiateSTKPush(ctx, STKPushRequest{
+			TenantID: "t", OrderReference: "ORD-AIR", Phone: "0712345678", AmountCents: 150000, Rail: store.RailAirtelMoney,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e, pi
+	}
+	cbFor := func(pi *store.PaymentIntent, id string, extra map[string]any) []byte {
+		tx := map[string]any{"id": id, "currency": "KES", "X-Reference-Id": pi.CheckoutRequestID}
+		for k, v := range extra {
+			tx[k] = v
+		}
+		raw, _ := json.Marshal(map[string]any{"transaction": tx})
+		return raw
+	}
+
+	// Success with no amount field must not settle.
+	e, pi := mk(t)
+	if _, _, err := e.HandleAirtelCallback(ctx, "t", cbFor(pi, "AT-NOAMT", map[string]any{"status": "SUCCESSFUL"})); !errors.Is(err, money.ErrAmountMismatch) {
+		t.Fatalf("amount-less Airtel success err = %v", err)
+	}
+
+	// Unknown status must error and leave the payment pending.
+	e, pi = mk(t)
+	if _, _, err := e.HandleAirtelCallback(ctx, "t", cbFor(pi, "AT-UNK", map[string]any{"status": "SUCCESFUL", "amount": "1500.00"})); err == nil {
+		t.Fatal("unknown Airtel status must error")
+	}
+	got, _ := e.store.GetPayment(ctx, "t", pi.ID)
+	if got.Status == store.StatusFailed || got.Status == store.StatusSucceeded {
+		t.Fatalf("unknown status changed payment state to %s", got.Status)
+	}
+
+	// Recognized success with matching amount settles.
+	e, pi = mk(t)
+	settled, _, err := e.HandleAirtelCallback(ctx, "t", cbFor(pi, "AT-OK", map[string]any{"status": "SUCCESSFUL", "amount": "1500.00"}))
+	if err != nil || settled.Status != store.StatusSucceeded {
+		t.Fatalf("valid Airtel callback: %+v err=%v", settled, err)
 	}
 }
 

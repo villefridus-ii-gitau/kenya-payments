@@ -89,7 +89,7 @@ func TestReconcileWithMisspelledProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"` + pay.CheckoutRequestID + `","ResultCode":0,"CallbackMetadata":{"Item":[{"Name":"MpesaReceiptNumber","Value":"R-TYPO"}]}}}}`)
+	raw := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"` + pay.CheckoutRequestID + `","ResultCode":0,"CallbackMetadata":{"Item":[{"Name":"Amount","Value":1000},{"Name":"MpesaReceiptNumber","Value":"R-TYPO"}]}}}}`)
 	if _, _, err := client.HandleCallback(ctx, raw); err != nil {
 		t.Fatal(err)
 	}

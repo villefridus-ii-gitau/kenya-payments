@@ -121,6 +121,9 @@ type PaystackCharge struct {
 }
 
 func ParsePaystackCharge(raw []byte) (*PaystackCharge, error) {
+	if err := checkCallbackSize(raw); err != nil {
+		return nil, err
+	}
 	var event struct {
 		Name string          `json:"event"`
 		Data json.RawMessage `json:"data"`
@@ -135,6 +138,9 @@ func ParsePaystackCharge(raw []byte) (*PaystackCharge, error) {
 	if err := json.Unmarshal(event.Data, &charge); err != nil {
 		return nil, err
 	}
+	charge.Reference = strings.TrimSpace(charge.Reference)
+	charge.Currency = strings.ToUpper(strings.TrimSpace(charge.Currency))
+	charge.Status = strings.ToLower(strings.TrimSpace(charge.Status))
 	if charge.Reference == "" || charge.AmountCents <= 0 || charge.Currency == "" || charge.Status != "success" {
 		return nil, fmt.Errorf("incomplete Paystack charge confirmation")
 	}

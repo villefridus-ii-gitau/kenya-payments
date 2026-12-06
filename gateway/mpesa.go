@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -343,12 +342,22 @@ type ParsedSTKCallback struct {
 	ResultCode        int
 	ResultDesc        string
 	AmountKES         float64
-	MpesaReceipt      string
-	PhoneNumber       string
+	// AmountPresent reports whether CallbackMetadata carried an Amount
+	// item. Settlement of a successful callback requires it: an absent
+	// amount previously settled with no amount verification at all.
+	AmountPresent bool
+	MpesaReceipt  string
+	PhoneNumber   string
 }
+
+// maxSTKCallbackItems bounds CallbackMetadata items in one callback.
+const maxSTKCallbackItems = 1000
 
 // ParseSTKCallback decodes a Daraja STK Push callback JSON payload.
 func ParseSTKCallback(raw []byte) (*ParsedSTKCallback, error) {
+	if err := checkCallbackSize(raw); err != nil {
+		return nil, err
+	}
 	var body struct {
 		Body struct {
 			STKCallback struct {
@@ -369,6 +378,8 @@ func ParseSTKCallback(raw []byte) (*ParsedSTKCallback, error) {
 		return nil, err
 	}
 	cb := body.Body.STKCallback
+	cb.CheckoutRequestID = strings.TrimSpace(cb.CheckoutRequestID)
+	cb.MerchantRequestID = strings.TrimSpace(cb.MerchantRequestID)
 	if cb.CheckoutRequestID == "" {
 		return nil, fmt.Errorf("missing CheckoutRequestID in Daraja stkCallback")
 	}
@@ -388,18 +399,33 @@ func ParseSTKCallback(raw []byte) (*ParsedSTKCallback, error) {
 		ResultCode:        int(code),
 		ResultDesc:        cb.ResultDesc,
 	}
+	if len(cb.CallbackMetadata.Item) > maxSTKCallbackItems {
+		return nil, fmt.Errorf("stkCallback has too many metadata items")
+	}
+	seen := map[string]string{}
 	for _, it := range cb.CallbackMetadata.Item {
+		name := strings.TrimSpace(it.Name)
 		value := jsonAmountString(it.Value)
+		// Duplicate metadata with differing values is ambiguous: the
+		// last item must not silently choose the settled amount/receipt.
+		lower := strings.ToLower(name)
+		if prev, dup := seen[lower]; dup && prev != value {
+			return nil, fmt.Errorf("conflicting duplicate %q in stkCallback", name)
+		}
+		seen[lower] = value
 		switch {
-		case strings.EqualFold(it.Name, "Amount"):
-			amount, parseErr := strconv.ParseFloat(value, 64)
-			if parseErr != nil || amount <= 0 {
-				return nil, fmt.Errorf("invalid Amount in stkCallback")
+		case strings.EqualFold(name, "Amount"):
+			// Exact decimal parsing: strconv.ParseFloat accepted
+			// "NaN"/"+Inf" as amounts here.
+			cents, parseErr := parseProviderAmount(value)
+			if parseErr != nil {
+				return nil, fmt.Errorf("%w: invalid Amount in stkCallback", money.ErrAmountMismatch)
 			}
-			out.AmountKES = amount
-		case strings.EqualFold(it.Name, "MpesaReceiptNumber"):
+			out.AmountKES = float64(cents) / 100
+			out.AmountPresent = true
+		case strings.EqualFold(name, "MpesaReceiptNumber"):
 			out.MpesaReceipt = value
-		case strings.EqualFold(it.Name, "PhoneNumber"):
+		case strings.EqualFold(name, "PhoneNumber"):
 			out.PhoneNumber = value
 		}
 	}

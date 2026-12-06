@@ -80,7 +80,7 @@ func TestAllMpesaEndpointsOverHTTP(t *testing.T) {
 	}
 	cb, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
 		"CheckoutRequestID": pay.CheckoutRequestID, "ResultCode": 0,
-		"CallbackMetadata": map[string]any{"Item": []map[string]any{{"Name": "MpesaReceiptNumber", "Value": "APIREV1"}}},
+		"CallbackMetadata": map[string]any{"Item": []map[string]any{{"Name": "Amount", "Value": 100}, {"Name": "MpesaReceiptNumber", "Value": "APIREV1"}}},
 	}}})
 	if _, _, err := hub.Engine.HandleMpesaSTKCallback(ctx, cb); err != nil {
 		t.Fatal(err)

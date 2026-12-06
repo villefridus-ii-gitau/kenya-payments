@@ -72,7 +72,7 @@ func TestFullScaleMultiDatabaseKenyaPayments(t *testing.T) {
 		receipt := fmt.Sprintf("RKT%05d", i)
 		cb, _ := json.Marshal(map[string]any{"Body": map[string]any{"stkCallback": map[string]any{
 			"CheckoutRequestID": pi.CheckoutRequestID, "ResultCode": 0,
-			"CallbackMetadata": map[string]any{"Item": []map[string]any{{"Name": "MpesaReceiptNumber", "Value": receipt}}},
+			"CallbackMetadata": map[string]any{"Item": []map[string]any{{"Name": "Amount", "Value": amt / 100}, {"Name": "MpesaReceiptNumber", "Value": receipt}}},
 		}}})
 		if _, rep, err := hub.Engine.HandleMpesaSTKCallback(ctx, cb); err != nil || rep {
 			t.Fatalf("callback %d failed: rep=%v err=%v", i, rep, err)
