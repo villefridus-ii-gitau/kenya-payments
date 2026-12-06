@@ -21,8 +21,18 @@ func FuzzStoreRequests(f *testing.F) {
 
 		p := &store.PaymentIntent{ID: id, TenantID: tenant, AmountCents: amount, Status: store.StatusSucceeded}
 		err := st.SavePayment(ctx, p)
-		invalid := strings.TrimSpace(tenant) == "" || strings.TrimSpace(id) == "" ||
-			!utf8.ValidString(tenant) || !utf8.ValidString(id)
+		invalidID := func(s string) bool {
+			if s == "" || len(s) > 128 || strings.TrimSpace(s) != s || !utf8.ValidString(s) {
+				return true
+			}
+			for _, r := range s {
+				if r < 0x20 || r == 0x7f {
+					return true
+				}
+			}
+			return false
+		}
+		invalid := invalidID(tenant) || invalidID(id)
 		if invalid != (err != nil) {
 			t.Fatalf("SavePayment validation inconsistent: tenant=%q id=%q err=%v", tenant, id, err)
 		}
