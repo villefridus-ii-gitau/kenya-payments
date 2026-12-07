@@ -51,10 +51,14 @@ read-only by design (`permissions: contents: read`), so a failing nightly
 run must be committed back as a regression seed by a human. Fuzzing depth
 beyond minutes-per-target has never been run on this codebase.
 
-### 1.7 macOS/Windows test legs are unverified until their first CI run
-The cross-build job now executes tests on darwin/windows, but those legs
-were added without a local Windows/macOS execution to validate them
-(CLI exec-based tests and SQLite behaviour there are the risk areas).
+### 1.7 macOS/Windows test legs are unverified until their first green CI run
+A dedicated `test-platforms` job now executes the suite on native
+macOS/Windows runners. The first attempt instead ran `go test` with
+`GOOS=windows` on the Ubuntu cross-build runner and failed immediately
+with `exec format error` (cross-compiled binaries cannot execute on the
+host) — fixed by moving execution to native runners. Until that job goes
+green, platform-specific paths (CLI exec-based tests, SQLite behaviour,
+path handling) remain unverified on darwin/windows.
 
 ### 1.8 Examples are compiled, not executed
 Go examples are covered by `go build ./...`; the Python/TypeScript

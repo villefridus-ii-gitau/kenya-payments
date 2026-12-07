@@ -102,17 +102,30 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: ${{ matrix.os }}
           GOARCH: ${{ matrix.arch }}
-      # The Linux legs already run the full race suite in the go job; the
-      # macOS/Windows legs additionally execute the tests there so
-      # platform-specific paths (SQLite drivers, path handling, process
-      # signals in the CLI) are exercised somewhere.
-      - name: Test on non-Linux platforms
-        if: matrix.os != 'linux'
-        run: go test ./...
+
+  # Native test execution on macOS/Windows. This must run on real
+  # macOS/Windows runners: cross-compiling test binaries with GOOS set on
+  # the Ubuntu cross-build runner produces executables the host cannot run
+  # ("exec format error"). The Linux legs already race-test in the go job.
+  test-platforms:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+          - runner: macos-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
         env:
           CGO_ENABLED: '0'
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
 
   sdk:
     runs-on: ubuntu-latest
