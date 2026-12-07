@@ -83,10 +83,6 @@ func keySegments(key string) []string {
 				prev := runes[i-1]
 				nextIsLower := i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'
 				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || nextIsLower {
-					if prev >= 'A' && prev <= 'Z' && nextIsLower {
-						// cur holds the acronym; keep it whole and let
-						// the upper-case rune start the next segment.
-					}
 					flush()
 				}
 			}

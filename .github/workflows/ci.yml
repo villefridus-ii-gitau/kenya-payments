@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  # Nightly: the fuzz job expands its budget (see the fuzz job below).
+  schedule:
+    - cron: '30 3 * * *'
 
 permissions:
   contents: read
@@ -21,15 +24,61 @@ jobs:
       - run: go mod verify
       - name: Check Go module drift
         run: go mod tidy -diff
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
       - name: Check migration guard
         run: ./scripts/check-migrations.sh --self-test && ./scripts/check-migrations.sh .
       - run: go vet ./...
-      - run: go test -race -cover ./...
+      - name: Staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: Test (race detector + coverage)
+        run: go test -race -cover -coverprofile=coverage.out ./...
+      - name: Coverage summary
+        run: go tool cover -func=coverage.out | tail -1
+      - name: Benchmark smoke
+        run: go test -run=NONE -bench=. -benchtime=100x ./gateway/ ./store/
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: ./money/
+            target: FuzzMoneyHelpers
+          - pkg: ./normalize/
+            target: FuzzNormalizers
+          - pkg: ./routes/
+            target: FuzzRouteHelpers
+          - pkg: ./gateway/
+            target: FuzzCallbackParsers
+          - pkg: ./gateway/
+            target: FuzzExtendedEndpoints
+          - pkg: ./engine/
+            target: FuzzEngineRequests
+          - pkg: ./api/
+            target: FuzzHTTPSurface
+          - pkg: ./store/
+            target: FuzzStoreRequests
+          - pkg: ./cli/
+            target: FuzzServeAuth
+          - pkg: ./
+            target: FuzzPublicHelpers
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Fuzz smoke (20s per target; 5m on the nightly schedule)
+        run: go test -run=NONE -fuzz="^${{ matrix.target }}$" -fuzztime=${{ github.event_name == 'schedule' && '5m' || '20s' }} ${{ matrix.pkg }}
 
   cross-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       matrix:
         include:
@@ -49,6 +98,17 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go build ./...
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+      # The Linux legs already run the full race suite in the go job; the
+      # macOS/Windows legs additionally execute the tests there so
+      # platform-specific paths (SQLite drivers, path handling, process
+      # signals in the CLI) are exercised somewhere.
+      - name: Test on non-Linux platforms
+        if: matrix.os != 'linux'
+        run: go test ./...
         env:
           CGO_ENABLED: '0'
           GOOS: ${{ matrix.os }}

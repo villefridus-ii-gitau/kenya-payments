@@ -384,10 +384,3 @@ func jsonIntStrict(v any) (int64, error) {
 		return 0, fmt.Errorf("unsupported integer type %T", v)
 	}
 }
-
-// jsonInt is the tolerant form for non-critical metadata; financial result
-// codes must use jsonIntStrict so malformed values never mean success.
-func jsonInt(v any) int64 {
-	n, _ := jsonIntStrict(v)
-	return n
-}

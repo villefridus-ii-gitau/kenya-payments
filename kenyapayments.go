@@ -67,7 +67,7 @@ type (
 	AirtelConfig        = gateway.AirtelConfig
 	CardConfig          = gateway.CardConfig
 
-	// M-Pesa extended endpoints.
+	// STKQueryResponse and the other M-Pesa extended endpoints.
 	STKQueryResponse          = gateway.STKQueryResponse
 	C2BRegisterRequest        = gateway.C2BRegisterRequest
 	C2BRegisterResponse       = gateway.C2BRegisterResponse
@@ -90,7 +90,7 @@ type (
 	AccountBalanceResponse    = gateway.AccountBalanceResponse
 	DarajaResultCallback      = gateway.ResultCallback
 
-	// Airtel Money endpoints.
+	// AirtelRefundRequest and the other Airtel Money endpoints.
 	AirtelRefundRequest     = gateway.AirtelRefundRequest
 	AirtelRefundResponse    = gateway.AirtelRefundResponse
 	AirtelPayoutRequest     = gateway.AirtelPayoutRequest

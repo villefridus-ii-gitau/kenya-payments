@@ -2,8 +2,9 @@ package gateway
 
 import "context"
 
-// Optional provider capabilities. Constructors accept nil for any capability
-// they do not support; the engine falls back to the mock provider in that case.
+// STKQueryProvider is an optional provider capability. Constructors accept
+// nil for any capability they do not support; the engine falls back to the
+// mock provider in that case.
 type STKQueryProvider interface {
 	Name() string
 	QuerySTKPush(ctx context.Context, checkoutRequestID string) (*STKQueryResponse, error)

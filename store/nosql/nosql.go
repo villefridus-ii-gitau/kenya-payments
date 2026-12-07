@@ -1,3 +1,7 @@
+// Package nosql implements store.Store over a pluggable collection
+// backend (the bundled in-memory adapter, or a host-provided document
+// store), sharing the audit, ledger and payment persistence contracts
+// with the SQL store.
 package nosql
 
 import (

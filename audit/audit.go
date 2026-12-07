@@ -1,3 +1,5 @@
+// Package audit implements the tamper-evident, SHA-256 hash-chained audit
+// trail for Kenya Payments financial events.
 package audit
 
 import (

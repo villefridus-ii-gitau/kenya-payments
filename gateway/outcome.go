@@ -63,7 +63,7 @@ func ClassifyProviderError(err error) FailureClass {
 	}
 
 	var netErr net.Error
-	if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
+	if errors.As(err, &netErr) && netErr.Timeout() {
 		return FailureClass{Kind: KindTransient, Retryable: true, ReasonCode: "network"}
 	}
 	var urlErr *url.Error
