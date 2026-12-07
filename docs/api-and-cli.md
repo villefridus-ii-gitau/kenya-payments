@@ -26,6 +26,14 @@ reference for the CLI and the HTTP API you get when you call `kp.Mount(...)`.
    also returns `operation_id`. Production money-moving requests require an
    `idempotency_key` for payments, payouts, Daraja B2B and reversals, and Airtel
    refunds. B2B also accepts a stable `originator_conversation_id` as its key.
+5. **List endpoints are bounded.** `GET /v1/payments`, `/v1/invoices`,
+   `/v1/payouts`, `/v1/ledger/journals` and `/v1/audit` accept `?limit=`
+   (default `100`, maximum `1000`) and `?offset=` (default `0`) and echo
+   `limit`, `offset` and `count` in the response alongside the list. Values
+   outside those ranges are `400`s. Query parameters outside each endpoint's
+   allowlist, and duplicated parameters, are also `400`s (with a
+   "did you mean …?" suggestion for misspelled names) rather than being
+   silently ignored.
 
 ### Example
 

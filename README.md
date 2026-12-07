@@ -146,6 +146,9 @@ statuses; unknown rails are rejected instead of silently choosing M-Pesa.
 HTTP list filters (`?rail=`, `?status=`), route categories (`?category=mpse`)
 and reconciliation requests use the same normalization.
 
+Known gaps, deferred items and deliberate limitations are tracked in
+[docs/REMAINING-WORK.md](docs/REMAINING-WORK.md).
+
 ## Developing on this repository
 
 ```bash
