@@ -56,9 +56,11 @@ A dedicated `test-platforms` job now executes the suite on native
 macOS/Windows runners. The first attempt instead ran `go test` with
 `GOOS=windows` on the Ubuntu cross-build runner and failed immediately
 with `exec format error` (cross-compiled binaries cannot execute on the
-host) — fixed by moving execution to native runners. Until that job goes
-green, platform-specific paths (CLI exec-based tests, SQLite behaviour,
-path handling) remain unverified on darwin/windows.
+host) — fixed by moving execution to native runners. The first native
+Windows run then passed every package except the CLI tests, whose helper
+built the test binary without the `.exe` suffix Windows requires
+(fixed); the macOS leg has not yet reported. Until both legs are green,
+platform-specific paths remain partially unverified on darwin/windows.
 
 ### 1.8 Examples are compiled, not executed
 Go examples are covered by `go build ./...`; the Python/TypeScript

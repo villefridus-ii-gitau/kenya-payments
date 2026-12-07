@@ -5,12 +5,30 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/villefridus-ii-gitau/kenya-payments/payments"
 	"github.com/villefridus-ii-gitau/kenya-payments/store/nosql"
 )
+
+// cliBinary builds the CLI under test with the platform-correct binary
+// name: Windows refuses to execute an extensionless file path, which made
+// every exec-based CLI test fail on windows-latest with
+// "executable file not found in %PATH%".
+func cliBinary(t *testing.T) string {
+	t.Helper()
+	name := "kenya-payments"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := filepath.Join(t.TempDir(), name)
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, out)
+	}
+	return bin
+}
 
 type closeTracker struct {
 	*nosql.Store
@@ -23,10 +41,7 @@ func (c *closeTracker) Close() error {
 }
 
 func TestCLIFlagMisuseIsReported(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "kenya-payments")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build CLI: %v\n%s", err, out)
-	}
+	bin := cliBinary(t)
 	cases := []struct {
 		name string
 		args []string
@@ -50,10 +65,7 @@ func TestCLIFlagMisuseIsReported(t *testing.T) {
 }
 
 func TestCLIFlagPermutationsNeverPanic(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "kenya-payments")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build CLI: %v\n%s", err, out)
-	}
+	bin := cliBinary(t)
 	perms := [][]string{
 		{"routes", "--category", "mpesa"},
 		{"routes", "--category=mpesa"},
@@ -77,10 +89,7 @@ func TestCLIFlagPermutationsNeverPanic(t *testing.T) {
 }
 
 func TestCLISQLBackedFlagPermutations(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "kenya-payments")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build CLI: %v\n%s", err, out)
-	}
+	bin := cliBinary(t)
 	db := filepath.Join(t.TempDir(), "kp.db")
 	perms := [][]string{
 		{"migrate", "--db-dsn", db, "--db-dialect", "sqlite", "--table-prefix", "kp_"},
@@ -97,10 +106,7 @@ func TestCLISQLBackedFlagPermutations(t *testing.T) {
 }
 
 func TestCLIRandomizedArgumentPermutations(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "kenya-payments")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build CLI: %v\n%s", err, out)
-	}
+	bin := cliBinary(t)
 	pools := [][]string{
 		{"routes", "migrate", "trial-balance", "verify-audit", "verify"},
 		{"--category", "--tenant", "--db-dialect", "--db-dsn", "--json"},
@@ -181,10 +187,7 @@ func TestCloseHubsRunsBeforeExitPaths(t *testing.T) {
 }
 
 func TestPaymentsCLI(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "kenya-payments")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build CLI: %v\n%s", err, out)
-	}
+	bin := cliBinary(t)
 	dbPath := filepath.Join(t.TempDir(), "kp.db")
 	if out, err := exec.Command(bin, "migrate", "--db-dialect", "sqlite", "--db-dsn", dbPath).CombinedOutput(); err != nil {
 		t.Fatalf("migrate failed: %v\n%s", err, out)
