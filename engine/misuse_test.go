@@ -382,6 +382,30 @@ func TestCardCheckoutValidatesBeforeReservation(t *testing.T) {
 	}
 }
 
+// The single-transaction ceiling is KES-denominated: a large UGX card
+// checkout (regional wholesale) must not be rejected by comparing UGX
+// cents against the KES cap, while the same amount in KES still is.
+func TestCardCheckoutCapIsKESOnly(t *testing.T) {
+	ctx := context.Background()
+	e := New(nosql.NewMemoryStore(), nil, nil, nil, nil, nil)
+
+	ugx := CardInitRequest{
+		TenantID: "t", OrderReference: "ORD-UGX", Email: "buyer@example.com",
+		AmountCents: 364000000, Currency: "UGX", IdempotencyKey: "card-key-ugx",
+	}
+	if _, err := e.InitiateCardCheckout(ctx, ugx); err != nil {
+		t.Fatalf("large UGX card checkout rejected: %v", err)
+	}
+
+	kes := ugx
+	kes.Currency = "KES"
+	kes.OrderReference = "ORD-KES"
+	kes.IdempotencyKey = "card-key-kes"
+	if _, err := e.InitiateCardCheckout(ctx, kes); err == nil {
+		t.Fatal("large KES card checkout must still be rejected by the ceiling")
+	}
+}
+
 func TestB2BAndAirtelRefundValidateBeforeReserving(t *testing.T) {
 	ctx := context.Background()
 	e := New(nosql.NewMemoryStore(), nil, nil, nil, nil, nil)

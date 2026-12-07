@@ -274,9 +274,6 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 	if req.TenantID == "" || !validateEmailAddress(req.Email) || req.AmountCents <= 0 {
 		return nil, fmt.Errorf("tenant_id, a valid email, and positive amount_cents are required")
 	}
-	if req.AmountCents > money.MaxMpesaSingleTxCents {
-		return nil, fmt.Errorf("amount_cents exceeds the maximum of %d", money.MaxMpesaSingleTxCents)
-	}
 	if req.CallbackURL != "" && !validCallbackURL(req.CallbackURL) {
 		return nil, fmt.Errorf("callback_url must be an HTTPS URL (or HTTP on a loopback host)")
 	}
@@ -294,6 +291,13 @@ func (e *Engine) InitiateCardCheckout(ctx context.Context, req CardInitRequest) 
 		if r < 'A' || r > 'Z' {
 			return nil, fmt.Errorf("currency %q must be a three-letter code such as KES", req.Currency)
 		}
+	}
+	// The single-transaction ceiling is KES-denominated: apply it only
+	// to KES card checkouts. Amounts in other currencies (UGX/TZS/...)
+	// are not numerically comparable to a KES cap, and card rails are
+	// otherwise governed by provider limits.
+	if cur == "KES" && req.AmountCents > money.MaxMpesaSingleTxCents {
+		return nil, fmt.Errorf("amount_cents exceeds the maximum of %d", money.MaxMpesaSingleTxCents)
 	}
 	payID, err := randID("pay")
 	if err != nil {
