@@ -39,7 +39,8 @@ jobs:
             echo "vulnerable=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$status" -eq 3 ]; then
+          if grep -q "Vulnerability #" govulncheck-before.txt ||
+             grep -q "Your code is affected" govulncheck-before.txt; then
             echo "vulnerable=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
