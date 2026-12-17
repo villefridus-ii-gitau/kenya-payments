@@ -129,14 +129,14 @@ jobs:
             target="${{ github.event.repository.default_branch }}"
           fi
 
-          before=$(gh run list --repo "${{ github.repository }}" --workflow ci.yml --branch "$target" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // 0')
+          before=$(gh run list --repo "${{ github.repository }}" --workflow ci.yml --branch "$target" --event workflow_dispatch --limit 1 --json databaseId | jq -r '.[0].databaseId // 0')
           gh workflow run ci.yml --repo "${{ github.repository }}" --ref "$target" -f "ref=$target"
 
           run_id=""
           for _ in $(seq 1 60); do
             sleep 5
-            run_id=$(gh run list --repo "${{ github.repository }}" --workflow ci.yml --branch "$target" --event workflow_dispatch --limit 20 --json databaseId,status,headBranch \
-              --jq --argjson before "$before" 'map(select(.databaseId != $before and .headBranch == "'"$target"'")) | .[0].databaseId // empty')
+            run_id=$(gh run list --repo "${{ github.repository }}" --workflow ci.yml --branch "$target" --event workflow_dispatch --limit 20 --json databaseId,status,headBranch |
+              jq -r --argjson before "$before" --arg target "$target" 'map(select(.databaseId > $before and .headBranch == $target)) | .[0].databaseId // empty')
             if [ -n "$run_id" ]; then
               break
             fi
