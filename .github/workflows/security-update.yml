@@ -87,7 +87,7 @@ jobs:
       - name: Create or update security pull request
         if: steps.initial_scan.outputs.vulnerable == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SECURITY_UPDATE_TOKEN || github.token }}
         shell: bash
         run: |
           if git diff --quiet && git diff --cached --quiet; then
@@ -104,17 +104,23 @@ jobs:
 
           pr_number=$(gh pr list --repo "${{ github.repository }}" --head security/automated-updates --state open --json number --jq '.[0].number // empty')
           if [ -z "$pr_number" ]; then
+            set +e
             gh pr create \
               --repo "${{ github.repository }}" \
               --base "${{ github.event.repository.default_branch }}" \
               --head security/automated-updates \
               --title "chore: apply automated security updates" \
               --body "Automated Go and module dependency updates created after govulncheck detected vulnerabilities. The security update workflow reran govulncheck successfully."
+            pr_status=$?
+            set -e
+            if [ "$pr_status" -ne 0 ]; then
+              echo "::warning::Unable to create the security pull request. Configure repository Actions settings to allow PR creation or add a SECURITY_UPDATE_TOKEN secret with pull request write access."
+            fi
           fi
 
       - name: Dispatch and await CI
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SECURITY_UPDATE_TOKEN || github.token }}
         shell: bash
         run: |
           if [ "${{ steps.initial_scan.outputs.vulnerable }}" = "true" ]; then
