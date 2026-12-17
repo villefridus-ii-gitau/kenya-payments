@@ -4,11 +4,6 @@ on:
   push:
     branches:
       - main
-  pull_request:
-    types:
-      - opened
-      - synchronize
-      - reopened
   schedule:
     - cron: '30 4 * * *'
   workflow_dispatch:
@@ -16,28 +11,24 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 env:
   GOTOOLCHAIN: local
 
 jobs:
   update:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
-        env:
-          GOTOOLCHAIN: local
 
-      - name: Scan for vulnerabilities
+      - name: Scan with declared Go toolchain
         id: initial_scan
         shell: bash
-        env:
-          GOTOOLCHAIN: local
         run: |
           set +e
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./... 2>&1 | tee govulncheck-before.txt
@@ -61,12 +52,9 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: stable
-        env:
-          GOTOOLCHAIN: auto
 
       - name: Upgrade Go and dependencies
         if: steps.initial_scan.outputs.vulnerable == 'true'
-        shell: bash
         env:
           GOTOOLCHAIN: auto
         run: |
@@ -77,28 +65,34 @@ jobs:
       - name: Rescan after updates
         id: updated_scan
         if: steps.initial_scan.outputs.vulnerable == 'true'
-        shell: bash
         env:
           GOTOOLCHAIN: auto
+        shell: bash
         run: |
           set +e
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./... 2>&1 | tee govulncheck-after.txt
           status=${PIPESTATUS[0]}
           set -e
-
           echo "status=$status" >> "$GITHUB_OUTPUT"
-          exit 0
 
-      - name: Create or update security update pull request
+      - name: Require clean update rescan
+        if: steps.initial_scan.outputs.vulnerable == 'true'
+        run: |
+          if [ "${{ steps.updated_scan.outputs.status }}" -ne 0 ]; then
+            echo "govulncheck still reports vulnerabilities after updates." >&2
+            exit 1
+          fi
+
+      - name: Create or update security pull request
         if: steps.initial_scan.outputs.vulnerable == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          git diff --quiet && git diff --cached --quiet && {
-            echo "The vulnerability scan found vulnerabilities, but the update made no file changes."
-            exit 0
-          }
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "The vulnerability scan found vulnerabilities, but updates made no file changes." >&2
+            exit 1
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -107,43 +101,42 @@ jobs:
           git commit -m "chore: apply automated security updates"
           git push --force origin HEAD:security/automated-updates
 
-          pr_number=$(gh pr list \
-            --repo "${{ github.repository }}" \
-            --head security/automated-updates \
-            --state open \
-            --json number \
-            --jq '.[0].number // empty')
+          pr_number=$(gh pr list --repo "${{ github.repository }}" --head security/automated-updates --state open --json number --jq '.[0].number // empty')
           if [ -z "$pr_number" ]; then
             gh pr create \
               --repo "${{ github.repository }}" \
               --base "${{ github.event.repository.default_branch }}" \
               --head security/automated-updates \
               --title "chore: apply automated security updates" \
-              --body "Automated Go and module dependency updates created after govulncheck detected vulnerabilities. CI reran govulncheck after the updates."
-          else
-            gh pr edit "$pr_number" \
-              --repo "${{ github.repository }}" \
-              --title "chore: apply automated security updates" \
-              --body "Automated Go and module dependency updates created after govulncheck detected vulnerabilities. CI reran govulncheck after the updates."
+              --body "Automated Go and module dependency updates created after govulncheck detected vulnerabilities. The security update workflow reran govulncheck successfully."
           fi
 
-      - name: Require clean rescan
-        if: steps.initial_scan.outputs.vulnerable == 'true'
+      - name: Dispatch and await CI
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          if [ "${{ steps.updated_scan.outputs.status }}" -ne 0 ]; then
-            echo "govulncheck still reports vulnerabilities after the automated updates."
+          if [ "${{ steps.initial_scan.outputs.vulnerable }}" = "true" ]; then
+            target="security/automated-updates"
+          else
+            target="${{ github.event.repository.default_branch }}"
+          fi
+
+          before=$(gh run list --repo "${{ github.repository }}" --workflow ci.yml --branch "$target" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // 0')
+          gh workflow run ci.yml --repo "${{ github.repository }}" --ref "$target" -f "ref=$target"
+
+          run_id=""
+          for _ in $(seq 1 60); do
+            sleep 5
+            run_id=$(gh run list --repo "${{ github.repository }}" --workflow ci.yml --branch "$target" --event workflow_dispatch --limit 20 --json databaseId,status,headBranch \
+              --jq --argjson before "$before" 'map(select(.databaseId != $before and .headBranch == "'"$target"'")) | .[0].databaseId // empty')
+            if [ -n "$run_id" ]; then
+              break
+            fi
+          done
+          if [ -z "$run_id" ]; then
+            echo "Timed out locating dispatched CI run." >&2
             exit 1
           fi
 
-  pr-rescan:
-    if: github.event_name == 'pull_request' && github.head_ref == 'security/automated-updates'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: go.mod
-      - name: Rescan security update pull request
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+          gh run watch "$run_id" --repo "${{ github.repository }}" --exit-status
