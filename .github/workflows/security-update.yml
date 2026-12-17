@@ -18,7 +18,7 @@ permissions:
   pull-requests: write
 
 env:
-  GOTOOLCHAIN: auto
+  GOTOOLCHAIN: local
 
 jobs:
   update:
@@ -29,11 +29,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: stable
+          go-version-file: go.mod
+        env:
+          GOTOOLCHAIN: local
 
       - name: Scan for vulnerabilities
         id: initial_scan
         shell: bash
+        env:
+          GOTOOLCHAIN: local
         run: |
           set +e
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./... 2>&1 | tee govulncheck-before.txt
@@ -52,9 +56,19 @@ jobs:
           echo "govulncheck failed unexpectedly (exit $status)." >&2
           exit "$status"
 
+      - name: Set up stable Go for updates
+        if: steps.initial_scan.outputs.vulnerable == 'true'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: stable
+        env:
+          GOTOOLCHAIN: auto
+
       - name: Upgrade Go and dependencies
         if: steps.initial_scan.outputs.vulnerable == 'true'
         shell: bash
+        env:
+          GOTOOLCHAIN: auto
         run: |
           go get go@latest
           go get -u ./...
@@ -64,6 +78,8 @@ jobs:
         id: updated_scan
         if: steps.initial_scan.outputs.vulnerable == 'true'
         shell: bash
+        env:
+          GOTOOLCHAIN: auto
         run: |
           set +e
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./... 2>&1 | tee govulncheck-after.txt
@@ -128,6 +144,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: stable
+          go-version-file: go.mod
       - name: Rescan security update pull request
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
